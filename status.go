@@ -36,6 +36,7 @@ type jobInfo struct {
 type status struct {
 	Name          string         `json:"name"`
 	RemoteControl bool           `json:"remote_control"`
+	WifiMode      wifiMode       `json:"wifi_mode"`
 	Transfers     []transferInfo `json:"transfers"`
 	ExecJobs      []jobInfo      `json:"exec_jobs"`
 }
@@ -47,7 +48,7 @@ var (
 )
 
 func snapshot() status {
-	s := status{Name: myName(), RemoteControl: remoteAllowed(), Transfers: []transferInfo{}, ExecJobs: []jobInfo{}}
+	s := status{Name: myName(), RemoteControl: remoteAllowed(), WifiMode: currentMode(), Transfers: []transferInfo{}, ExecJobs: []jobInfo{}}
 	xferMu.Lock()
 	for p := range xfers {
 		s.Transfers = append(s.Transfers, transferInfo{Name: p.name, Dir: p.dir, Peer: p.peer, Done: p.n.Load(), Size: p.of, Started: p.start})

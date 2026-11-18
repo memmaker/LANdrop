@@ -5,6 +5,7 @@ import (
 	"bufio"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
+	"golang.org/x/net/ipv4"
 )
 
 //go:embed Icon.png
@@ -32,18 +34,19 @@ type beacon struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Port int    `json:"port"`
+	Host bool   `json:"host,omitempty"` // can host a hotspot
 }
 
 type header struct {
-	Type string `json:"type"` // "chat" | "file" | "control"
+	Type string `json:"type"` // "chat" | "file" | "control" | "hotspot"
 	From string `json:"from"`
 	Text string `json:"text,omitempty"`
 	Name string `json:"name,omitempty"`
 	Size int64  `json:"size,omitempty"`
 	Xfer string `json:"xfer,omitempty"` // transfer timestamp; groups files of one drop
 
-	// control request fields (Type == "control")
-	Op   string          `json:"op,omitempty"`   // "exec" | "launch"
+	// request fields (Type == "control" or "hotspot")
+	Op   string          `json:"op,omitempty"`   // e.g. "exec", "launch"; hotspot: see hotspot.go
 	Pass string          `json:"pass,omitempty"` // shared passphrase, compared on the receiver
 	Data json.RawMessage `json:"data,omitempty"` // op-specific payload
 }
@@ -97,7 +100,7 @@ func setControlled(s string) {
 
 func main() {
 	host, _ := os.Hostname()
-	self = beacon{ID: fmt.Sprintf("%s-%d", host, os.Getpid()), Name: host}
+	self = beacon{ID: fmt.Sprintf("%s-%d", host, os.Getpid()), Name: host, Host: platform.canHost}
 
 	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
@@ -108,7 +111,10 @@ func main() {
 	a := app.New()
 	a.SetIcon(fyne.NewStaticResource("Icon.png", iconPNG))
 	gui = true
-	w := a.NewWindow("LANdrop - " + host)
+	if n := a.Preferences().String("name"); n != "" {
+		self.Name = n
+	}
+	w := a.NewWindow("LANdrop - " + self.Name)
 	log.Wrapping = fyne.TextWrapWord
 	log.Selectable = true
 
@@ -164,6 +170,23 @@ func main() {
 			go sendPath(p, path, filepath.Base(path), time.Now().Format(xferLayout))
 		}, w)
 	})
+	// Hotspot: one toggle for the whole LAN, see hotspot.go.
+	hotspotLabel := map[wifiMode]string{wifiRouter: "Hotspot", wifiHost: "Stop Hotspot", wifiClient: "Stop Hotspot"}
+	var hotspot *widget.Button
+	hotspot = widget.NewButton(hotspotLabel[wifiRouter], func() {
+		var preferred *peer
+		if p := sortedPeers(); selected >= 0 && selected < len(p) {
+			preferred = p[selected]
+		}
+		hotspot.Disable()
+		go func() {
+			if err := toggleHotspot(preferred); err != nil {
+				appendLog("hotspot error: " + err.Error())
+			}
+			fyne.Do(hotspot.Enable)
+		}()
+	})
+	onWifiMode = func(m wifiMode) { fyne.Do(func() { hotspot.SetText(hotspotLabel[m]) }) }
 	subfolder = a.Preferences().Bool("subfolder")
 	sub := widget.NewCheck("Subfolder per Transfer", func(b bool) { subfolder = b; a.Preferences().SetBool("subfolder", b) })
 	sub.SetChecked(subfolder)
@@ -216,7 +239,7 @@ func main() {
 
 	ctrlBar := container.NewVBox(container.NewBorder(nil, nil, remote, nil, pw), banner)
 	split := container.NewHSplit(peerList,
-		container.NewBorder(ctrlBar, container.NewBorder(nil, nil, nil, container.NewHBox(sub, sendFile), msg), nil, nil, container.NewBorder(nil, transfers, nil, nil, logScroll)))
+		container.NewBorder(ctrlBar, container.NewBorder(nil, nil, nil, container.NewHBox(sub, hotspot, sendFile), msg), nil, nil, container.NewBorder(nil, transfers, nil, nil, logScroll)))
 	split.Offset = 0.3
 	w.SetContent(split)
 	w.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
@@ -267,7 +290,7 @@ func sendPath(p *peer, path, name, xfer string) {
 	st, _ := f.Stat()
 	appendLog(fmt.Sprintf("sending %s (%s) -> %s", name, humanBytes(float64(st.Size())), p.Name))
 	t := time.Now()
-	if err := sendFileRetry(p, header{Type: "file", From: myName(), Name: name, Size: st.Size(), Xfer: xfer}, f); err != nil {
+	if err := sendFileRetry(p.ID, header{Type: "file", From: myName(), Name: name, Size: st.Size(), Xfer: xfer}, f); err != nil {
 		appendLog("error: " + err.Error())
 		return
 	}
@@ -305,40 +328,109 @@ func appendLog(s string) {
 	})
 }
 
-// announce multicasts our beacon every 2s.
+// lanIface is one network a machine is on: an interface and its IPv4 address.
+// A machine can be on several at once (a hotspot host is on the router's
+// network and its own), and they come and go, so discovery follows them.
+type lanIface struct {
+	ifi net.Interface
+	ip  string
+}
+
+func lanIfaces() []lanIface {
+	var out []lanIface
+	ifs, err := net.Interfaces()
+	if err != nil {
+		appendLog("network error: " + err.Error())
+		return nil
+	}
+	const want, skip = net.FlagUp | net.FlagMulticast, net.FlagLoopback | net.FlagPointToPoint
+	for _, ifi := range ifs {
+		if ifi.Flags&want != want || ifi.Flags&skip != 0 {
+			continue
+		}
+		addrs, _ := ifi.Addrs()
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLinkLocalUnicast() {
+				out = append(out, lanIface{ifi, n.IP.String()})
+				break
+			}
+		}
+	}
+	return out
+}
+
+// errLog logs an error per key only when it changes, for loops that would
+// otherwise repeat it every few seconds.
+type errLog map[string]string
+
+func (l errLog) note(key string, err error) {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	if l[key] != msg {
+		l[key] = msg
+		if err != nil {
+			appendLog(key + ": " + msg)
+		}
+	}
+}
+
+// announce multicasts our beacon every 2s on every network we are on.
 func announce() {
-	addr, _ := net.ResolveUDPAddr("udp4", mcastAddr)
-	c, err := net.DialUDP("udp4", nil, addr)
+	group, _ := net.ResolveUDPAddr("udp4", mcastAddr)
+	c, err := net.ListenPacket("udp4", ":0")
 	if err != nil {
 		appendLog("multicast error: " + err.Error())
 		return
 	}
+	pc := ipv4.NewPacketConn(c)
+	errs := errLog{}
 	for ; ; time.Sleep(2 * time.Second) {
 		mu.Lock()
 		b, _ := json.Marshal(self)
 		mu.Unlock()
-		c.Write(b)
+		for _, l := range lanIfaces() {
+			err := pc.SetMulticastInterface(&l.ifi)
+			if err == nil {
+				_, err = pc.WriteTo(b, nil, group)
+			}
+			errs.note("announce on "+l.ifi.Name, err)
+		}
 	}
 }
 
-// discover listens for beacons; peers unseen for 7s are dropped.
+// discover listens for beacons on every network we are on; peers unseen for 7s
+// are dropped.
 func discover() {
-	addr, _ := net.ResolveUDPAddr("udp4", mcastAddr)
-	c, err := net.ListenMulticastUDP("udp4", nil, addr)
-	if err != nil {
-		appendLog("multicast error: " + err.Error())
-		return
+	group, _ := net.ResolveUDPAddr("udp4", mcastAddr)
+	type network struct { // a new address on an interface means a new network
+		name string
+		ip   string
 	}
-	c.SetReadBuffer(1 << 16)
-	buf := make([]byte, 1500)
-	for {
-		c.SetReadDeadline(time.Now().Add(3 * time.Second))
-		n, from, err := c.ReadFromUDP(buf)
-		var b beacon
-		if err == nil && json.Unmarshal(buf[:n], &b) == nil && b.ID != self.ID {
-			mu.Lock()
-			peers[b.ID] = &peer{beacon: b, Addr: from.IP.String(), Seen: time.Now()}
-			mu.Unlock()
+	listening := map[network]*net.UDPConn{}
+	errs := errLog{}
+	for ; ; time.Sleep(2 * time.Second) {
+		now := map[network]bool{}
+		for _, l := range lanIfaces() {
+			key := network{l.ifi.Name, l.ip}
+			now[key] = true
+			if listening[key] != nil {
+				continue
+			}
+			c, err := net.ListenMulticastUDP("udp4", &l.ifi, group)
+			errs.note("listen on "+l.ifi.Name, err)
+			if err != nil {
+				continue
+			}
+			listening[key] = c
+			go readBeacons(c)
+		}
+		for key, c := range listening {
+			if !now[key] {
+				c.Close() // ends its readBeacons
+				delete(listening, key)
+			}
 		}
 		mu.Lock()
 		for id, p := range peers {
@@ -351,24 +443,46 @@ func discover() {
 	}
 }
 
+// readBeacons records peers heard on c until c is closed.
+func readBeacons(c *net.UDPConn) {
+	c.SetReadBuffer(1 << 16)
+	buf := make([]byte, 1500)
+	for {
+		n, from, err := c.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		var b beacon
+		if json.Unmarshal(buf[:n], &b) == nil && b.ID != self.ID {
+			mu.Lock()
+			peers[b.ID] = &peer{beacon: b, Addr: from.IP.String(), Seen: time.Now()}
+			mu.Unlock()
+		}
+	}
+}
+
 // progress is one transfer: a row (label, bar, cancel) that writes through to w.
 type progress struct {
-	w     io.Writer
-	dir   direction
-	name  string
-	peer  string       // display name of the other side
-	n     atomic.Int64 // bytes done; read by status while the transfer writes
-	of    int64
-	last  time.Time
-	bar   *widget.ProgressBar
-	stat  *widget.Label
-	row   fyne.CanvasObject
-	start time.Time
-	from  int64 // bytes already present when this transfer started
+	w    io.Writer
+	dir  direction
+	name string
+	peer string       // display name of the other side
+	n    atomic.Int64 // bytes done; read by status while the transfer writes
+	of   int64
+	conn net.Conn
+	// cancelled is set by the Cancel button, to tell a user's cancel from a
+	// connection that was dropped and should resume.
+	cancelled atomic.Bool
+	last      time.Time
+	bar       *widget.ProgressBar
+	stat      *widget.Label
+	row       fyne.CanvasObject
+	start     time.Time
+	from      int64 // bytes already present when this transfer started
 }
 
 func newProgress(w io.Writer, c net.Conn, dir direction, name, peer string, n, of int64) *progress {
-	p := &progress{w: w, dir: dir, name: name, peer: peer, of: of, from: n, start: time.Now()}
+	p := &progress{w: w, conn: c, dir: dir, name: name, peer: peer, of: of, from: n, start: time.Now()}
 	p.n.Store(n)
 	xferMu.Lock()
 	xfers[p] = struct{}{}
@@ -378,7 +492,7 @@ func newProgress(w io.Writer, c net.Conn, dir direction, name, peer string, n, o
 	}
 	p.bar = widget.NewProgressBar()
 	p.stat = widget.NewLabel("")
-	p.row = container.NewBorder(nil, nil, widget.NewLabel(arrows[dir]+name), container.NewHBox(p.stat, widget.NewButton("Cancel", func() { c.Close() })), p.bar)
+	p.row = container.NewBorder(nil, nil, widget.NewLabel(arrows[dir]+name), container.NewHBox(p.stat, widget.NewButton("Cancel", func() { p.cancelled.Store(true); c.Close() })), p.bar)
 	fyne.Do(func() { transfers.Add(p.row) })
 	return p
 }
@@ -442,22 +556,90 @@ func send(p *peer, h header, body *os.File) error {
 	pr := newProgress(c, c, sending, h.Name, p.Name, off.Offset, h.Size)
 	defer pr.done()
 	_, err = io.Copy(pr, body)
+	if pr.cancelled.Load() {
+		return errCancelled
+	}
 	return err
 }
 
+var errCancelled = errors.New("cancelled")
+
+// How long a send keeps trying to reach its peer again without making progress.
+// Long enough for both machines to change Wi-Fi network (hotspot mode).
+const resumeWindow = 2 * time.Minute
+
 // sendFileRetry resumes automatically on failure; a manual re-send also resumes.
-func sendFileRetry(p *peer, h header, f *os.File) (err error) {
-	for i := 0; i < 3; i++ {
-		if err = send(p, h, f); err == nil {
-			return nil
+// The peer is looked up by ID on every attempt, so the send follows it to a new
+// address.
+func sendFileRetry(peerID string, h header, f *os.File) error {
+	deadline := time.Now().Add(resumeWindow)
+	var reached int64
+	for waiting := false; ; time.Sleep(2 * time.Second) {
+		p, err := findPeer(peerID)
+		if err == nil {
+			if err = send(p, h, f); err == nil || errors.Is(err, errCancelled) {
+				return err
+			}
 		}
-		if strings.Contains(err.Error(), "closed") {
-			return err // cancelled locally
+		if pos, _ := f.Seek(0, io.SeekCurrent); pos > reached { // progress: start a new window
+			reached, waiting = pos, false
+			deadline = time.Now().Add(resumeWindow)
 		}
-		appendLog("retrying: " + err.Error())
-		time.Sleep(2 * time.Second)
+		if time.Now().After(deadline) {
+			return err
+		}
+		if !waiting {
+			waiting = true
+			appendLog(fmt.Sprintf("%s interrupted, resuming when the peer is reachable: %v", h.Name, err))
+		}
 	}
-	return err
+}
+
+// interruptTransfers drops the connection of every running transfer, so both
+// sides notice at once and the senders resume over the current network.
+func interruptTransfers() {
+	xferMu.Lock()
+	defer xferMu.Unlock()
+	for p := range xfers {
+		if p.conn != nil {
+			p.conn.Close()
+		}
+	}
+}
+
+// One receiver per .part file. A sender that lost its connection reconnects
+// while the old receiver may still be waiting on the dead one.
+type receiver struct {
+	c    net.Conn
+	done chan struct{}
+}
+
+var (
+	recvMu    sync.Mutex
+	receivers = map[string]*receiver{}
+)
+
+// claimPart makes c the only receiver of part, ending a previous one first.
+// The returned func releases the claim.
+func claimPart(part string, c net.Conn) func() {
+	r := &receiver{c: c, done: make(chan struct{})}
+	for {
+		recvMu.Lock()
+		old := receivers[part]
+		if old == nil {
+			receivers[part] = r
+			recvMu.Unlock()
+			return func() {
+				recvMu.Lock()
+				delete(receivers, part)
+				recvMu.Unlock()
+				close(r.done)
+			}
+		}
+		recvMu.Unlock()
+		old.c.Close()
+		<-old.done
+	}
 }
 
 func handle(c net.Conn) {
@@ -476,6 +658,8 @@ func handle(c net.Conn) {
 		appendLog(h.From + ": " + h.Text)
 	case "control":
 		handleControl(c, r, h)
+	case "hotspot":
+		handleHotspot(c, h)
 	case "file":
 		dir, _ := os.UserHomeDir()
 		dir = filepath.Join(dir, "Downloads")
@@ -488,6 +672,7 @@ func handle(c net.Conn) {
 			name = filepath.Join(h.Xfer, name)
 		}
 		part := filepath.Join(dir, name+".part")
+		defer claimPart(part, c)()
 		os.MkdirAll(filepath.Dir(part), 0o755)
 		f, err := os.OpenFile(part, os.O_RDWR|os.O_CREATE, 0o644)
 		if err != nil {
@@ -522,7 +707,10 @@ func handle(c net.Conn) {
 			ext := filepath.Ext(name)
 			path = filepath.Join(dir, fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), i, ext))
 		}
-		os.Rename(part, path)
+		if err := os.Rename(part, path); err != nil {
+			appendLog("error: " + err.Error())
+			return
+		}
 		appendLog(fmt.Sprintf("saved %s in %s (%s/s)", path, time.Since(t).Round(time.Millisecond), humanBytes(float64(h.Size-offset)/time.Since(t).Seconds())))
 	}
 }

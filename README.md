@@ -48,6 +48,19 @@ them): **Screen Recording** for `screenshot`, **Accessibility** for
 `send_input`. Both are requested the first time they are used, under System
 Settings › Privacy & Security.
 
+## Hotspot mode
+
+The **Hotspot** button moves every LANdrop machine off the Wi-Fi router onto a
+direct Wi-Fi link, for long transfers; **Stop Hotspot** moves everyone back.
+Running transfers resume across both switches. Either button works from any
+machine.
+
+A Windows machine hosts (Windows Mobile Hotspot, with the SSID and key set in
+Windows Settings); macOS can only join, so a Mac asks a Windows peer to host.
+Machines honour hotspot requests only when the **shared passphrase** matches
+(the "Allow Remote Control" toggle is not needed). Clients have no route to
+other machines on the router's network while hotspot mode is on.
+
 ## How it works
 
 Each instance announces itself on `239.77.77.77:7777` every two seconds and listens on a random TCP port. A transfer is one TCP connection: a JSON header line, then the receiver replies with the byte offset it already has in its `.part` file, then the sender streams the rest. No encryption: use it only on networks you trust.

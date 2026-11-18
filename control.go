@@ -257,6 +257,11 @@ func runLaunch(a launchArgs) ctrlResp {
 // callControl sends a control request to p and returns its reply. Used by the
 // MCP tool handlers on the gateway machine.
 func callControl(p *peer, op string, data any) (ctrlResp, error) {
+	return request(p, "control", op, data)
+}
+
+// request sends one header{Type: typ} request to p and returns its reply.
+func request(p *peer, typ, op string, data any) (ctrlResp, error) {
 	raw, err := json.Marshal(data)
 	if err != nil {
 		return ctrlResp{}, err
@@ -266,7 +271,7 @@ func callControl(p *peer, op string, data any) (ctrlResp, error) {
 		return ctrlResp{}, err
 	}
 	defer c.Close()
-	h := header{Type: "control", From: myName(), Op: op, Pass: remotePass(), Data: raw}
+	h := header{Type: typ, From: myName(), Op: op, Pass: remotePass(), Data: raw}
 	if err := json.NewEncoder(c).Encode(h); err != nil {
 		return ctrlResp{}, err
 	}
