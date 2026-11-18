@@ -5,8 +5,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/widget"
 )
 
 // Round-trips a file over the wire protocol and checks it lands in ~/Downloads intact.
@@ -65,6 +69,20 @@ func TestDirectBeacon(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("direct beacon did not register the peer")
+}
+
+// Text that changes while the app runs must not change the size of its slot.
+func TestFixedLabelKeepsItsSize(t *testing.T) {
+	test.NewApp()
+	l := widget.NewLabel("")
+	slot := fixedLabel(l, sampleTransferStat)
+	empty := slot.MinSize()
+	l.SetText("1.2 KB/s")
+	short := slot.MinSize()
+	l.SetText(strings.Repeat("a much longer status than the slot was made for ", 3))
+	if long := slot.MinSize(); empty != short || short != long {
+		t.Fatalf("slot size follows its text: %v, %v, %v", empty, short, long)
+	}
 }
 
 func TestHumanBytes(t *testing.T) {

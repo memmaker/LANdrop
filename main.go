@@ -90,6 +90,20 @@ func remotePass() string  { mu.Lock(); defer mu.Unlock(); return remotePw }
 // indicator). setControlled("") clears it.
 var ctrlStatus = widget.NewLabel("")
 
+// Sample texts that size the fixed-width parts of the window. Nothing in the
+// window takes its size from text that changes while it runs: such text gets a
+// fixed slot and is cut off with an ellipsis when it does not fit.
+const (
+	sampleTransferName = "→ a-fairly-long-file-name.ext"
+	sampleTransferStat = "999.9 MB/s  ETA 99h59m59s"
+)
+
+// fixedLabel puts l in a slot as wide as sample, whatever text l shows later.
+func fixedLabel(l *widget.Label, sample string) fyne.CanvasObject {
+	l.Truncation = fyne.TextTruncateEllipsis
+	return container.NewGridWrap(widget.NewLabel(sample).MinSize(), l)
+}
+
 func setControlled(s string) {
 	if !gui {
 		return
@@ -141,7 +155,11 @@ func main() {
 
 	peerList = widget.NewList(
 		func() int { mu.Lock(); defer mu.Unlock(); return len(peers) },
-		func() fyne.CanvasObject { return widget.NewLabel("") },
+		func() fyne.CanvasObject {
+			l := widget.NewLabel("")
+			l.Truncation = fyne.TextTruncateEllipsis
+			return l
+		},
 		func(i widget.ListItemID, o fyne.CanvasObject) {
 			if p := sortedPeers(); i < len(p) {
 				o.(*widget.Label).SetText(p[i].Name + " (" + p[i].Addr + ")")
@@ -208,6 +226,11 @@ func main() {
 		}()
 	})
 	onWifiMode = func(m wifiMode) { fyne.Do(func() { hotspot.SetText(hotspotLabel[m]) }) }
+	var hotspotSize fyne.Size // room for the widest label, so the button never changes size
+	for _, text := range hotspotLabel {
+		hotspotSize = hotspotSize.Max(widget.NewButton(text, nil).MinSize())
+	}
+	hotspotSlot := container.NewGridWrap(hotspotSize, hotspot)
 	subfolder = a.Preferences().Bool("subfolder")
 	sub := widget.NewCheck("Subfolder per Transfer", func(b bool) { subfolder = b; a.Preferences().SetBool("subfolder", b) })
 	sub.SetChecked(subfolder)
@@ -224,6 +247,7 @@ func main() {
 	// Banner shown only while remote control is on, with a kill switch that
 	// stops in-flight commands and turns remote control off.
 	var remote *widget.Check
+	ctrlStatus.Truncation = fyne.TextTruncateEllipsis
 	warn := widget.NewLabel("⚠ Remote control is ON — agents with the passphrase can control this machine")
 	kill := widget.NewButton("Kill switch", func() {
 		n := killAll()
@@ -260,7 +284,7 @@ func main() {
 
 	ctrlBar := container.NewVBox(container.NewBorder(nil, nil, remote, nil, pw), banner)
 	split := container.NewHSplit(peerList,
-		container.NewBorder(ctrlBar, container.NewBorder(nil, nil, nil, container.NewHBox(sub, hotspot, sendFile), msg), nil, nil, container.NewBorder(nil, transfers, nil, nil, logScroll)))
+		container.NewBorder(ctrlBar, container.NewBorder(nil, nil, nil, container.NewHBox(sub, hotspotSlot, sendFile), msg), nil, nil, container.NewBorder(nil, transfers, nil, nil, logScroll)))
 	split.Offset = 0.3
 	w.SetContent(split)
 	w.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
@@ -662,7 +686,10 @@ func newProgress(w io.Writer, c net.Conn, dir direction, name, peer string, n, o
 	}
 	p.bar = widget.NewProgressBar()
 	p.stat = widget.NewLabel("")
-	p.row = container.NewBorder(nil, nil, widget.NewLabel(arrows[dir]+name), container.NewHBox(p.stat, widget.NewButton("Cancel", func() { p.cancelled.Store(true); c.Close() })), p.bar)
+	p.row = container.NewBorder(nil, nil,
+		fixedLabel(widget.NewLabel(arrows[dir]+name), sampleTransferName),
+		container.NewHBox(fixedLabel(p.stat, sampleTransferStat), widget.NewButton("Cancel", func() { p.cancelled.Store(true); c.Close() })),
+		p.bar)
 	fyne.Do(func() { transfers.Add(p.row) })
 	return p
 }
