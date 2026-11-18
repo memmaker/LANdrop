@@ -56,8 +56,17 @@ direct Wi-Fi link, for long transfers; **Stop Hotspot** moves everyone back.
 Running transfers resume across both switches. Either button works from any
 machine.
 
-A Windows machine hosts (Windows Mobile Hotspot, with the SSID and key set in
-Windows Settings); macOS can only join, so a Mac asks a Windows peer to host.
+The machine where the button is pressed hosts the hotspot; select a peer first
+to make that peer host instead.
+
+- **Windows host:** Windows Mobile Hotspot, with the SSID and key set in Windows
+  Settings. The host stays on the router and shares its internet with the
+  clients.
+- **macOS host:** an access point with a fresh name and key per session. The Mac
+  leaves the router while it hosts, so it has no internet unless it is wired.
+  This uses a private macOS framework (CoreWiFi) and may break with a macOS
+  update.
+
 Machines honour hotspot requests only when the **shared passphrase** matches
 (the "Allow Remote Control" toggle is not needed). Clients have no route to
 other machines on the router's network while hotspot mode is on.
