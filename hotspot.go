@@ -49,6 +49,9 @@ type hotspotOS struct {
 	stop         func() error                 // turn it off
 	join         func(hotspotCreds) error     // ask this machine's Wi-Fi to connect to a hotspot
 	forget       func(hotspotCreds) error     // optional: remove what join left in the system's Wi-Fi settings
+	// hosting, optional: is the system's hotspot on right now? It outlives the
+	// app on Windows, so the app asks at startup instead of assuming.
+	hosting func() (bool, error)
 	// linkLocal: discover peers over IPv6 link-local on this interface. Needed
 	// where a hotspot hands out no IPv4 addresses (a Mac's).
 	linkLocal func(ifname string) bool
@@ -76,9 +79,45 @@ func currentMode() wifiMode { mu.Lock(); defer mu.Unlock(); return mode }
 func setMode(m wifiMode, host string) {
 	mu.Lock()
 	mode, hotspotHost = m, host
+	self.Hosting = m == wifiHost // told to peers in our beacon
 	mu.Unlock()
 	appendLog("Wi-Fi mode: " + string(m))
 	onWifiMode(m)
+}
+
+// restoreMode sets the mode from what the system is actually doing, at startup.
+func restoreMode() {
+	if platform.hosting == nil {
+		return
+	}
+	on, err := platform.hosting()
+	if err != nil {
+		appendLog("hotspot state: " + err.Error())
+		return
+	}
+	if on {
+		setMode(wifiHost, "")
+	}
+}
+
+// followHost keeps a machine that is not hosting in step with what peers'
+// beacons say: a peer hosting a hotspot puts it in client mode, and its host
+// no longer hosting puts it back in router mode. This covers what the
+// join/leave requests cannot: an app restarted during hotspot mode, and a
+// leave that never arrived. Client mode therefore means "a peer's hotspot is
+// active", also on a machine that could not join it.
+func followHost(b beacon) {
+	mu.Lock()
+	m, current := mode, hotspotHost
+	_, currentOnline := peers[current]
+	mu.Unlock()
+	switch {
+	case b.Hosting && (m == wifiRouter || (m == wifiClient && !currentOnline)):
+		setMode(wifiClient, b.ID)
+	case !b.Hosting && m == wifiClient && b.ID == current:
+		interruptTransfers() // they resume over the router
+		setMode(wifiRouter, "")
+	}
 }
 
 // toggleHotspot is the Hotspot button: it turns hotspot mode on or off for the

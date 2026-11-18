@@ -19,16 +19,18 @@ import (
 
 var platform = hotspotOS{
 	canHost:   true,
-	creds:     func() (hotspotCreds, error) { return tether("config") },
+	creds:     func() (hotspotCreds, error) { t, err := tether("config"); return t.hotspotCreds, err },
 	start:     func(hotspotCreds) error { _, err := tether("start"); return err },
 	stop:      func() error { _, err := tether("stop"); return err },
+	hosting:   func() (bool, error) { t, err := tether("config"); return t.On, err },
 	join:      joinHotspotOS,
 	forget:    forgetHotspotOS,
 	linkLocal: func(string) bool { return true },
 }
 
 // tetherScript starts or stops tethering, or does neither ("config"), as
-// $env:LANDROP_TETHER says, and prints the access point's credentials as JSON.
+// $env:LANDROP_TETHER says, and prints the access point's credentials and
+// whether it is on as JSON.
 const tetherScript = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -47,11 +49,17 @@ try {
     if ("$($task.Result.Status)" -ne 'Success') { throw "$($task.Result.Status) $($task.Result.AdditionalErrorMessage)" }
   }
   $cfg = $mgr.GetCurrentAccessPointConfiguration()
-  @{ssid = $cfg.Ssid; key = $cfg.Passphrase} | ConvertTo-Json -Compress
+  @{ssid = $cfg.Ssid; key = $cfg.Passphrase; on = ("$($mgr.TetheringOperationalState)" -eq 'On')} | ConvertTo-Json -Compress
 } catch { [Console]::Error.WriteLine($_); exit 1 }
 `
 
-func tether(action string) (hotspotCreds, error) {
+// tethering is Windows Mobile Hotspot's state.
+type tethering struct {
+	hotspotCreds
+	On bool `json:"on"`
+}
+
+func tether(action string) (tethering, error) {
 	u := utf16.Encode([]rune(tetherScript))
 	raw := make([]byte, 0, 2*len(u))
 	for _, c := range u {
@@ -64,11 +72,11 @@ func tether(action string) (hotspotCreds, error) {
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return hotspotCreds{}, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+		return tethering{}, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	var c hotspotCreds
+	var c tethering
 	if err := json.Unmarshal(bytes.TrimSpace(out), &c); err != nil {
-		return hotspotCreds{}, fmt.Errorf("unexpected tethering output %q: %w", out, err)
+		return tethering{}, fmt.Errorf("unexpected tethering output %q: %w", out, err)
 	}
 	return c, nil
 }

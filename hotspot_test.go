@@ -172,6 +172,31 @@ func TestHotspotInviteNeedsPassphrase(t *testing.T) {
 	}
 }
 
+// A machine that is not hosting follows its peers' beacons: a hosting peer puts
+// it in client mode (an app restarted during hotspot mode), and that host no
+// longer hosting puts it back (a leave that never arrived).
+func TestModeFollowsHostBeacon(t *testing.T) {
+	host := beacon{ID: "host-1", Name: "host", Port: 1, Hosting: true}
+	from := &net.UDPAddr{IP: net.IPv4(192, 168, 137, 1)}
+	t.Cleanup(func() { mu.Lock(); delete(peers, host.ID); mu.Unlock(); setMode(wifiRouter, "") })
+
+	heard(host, from)
+	followHost(host)
+	if m := currentMode(); m != wifiClient {
+		t.Fatalf("mode = %s with a hosting peer, want %s", m, wifiClient)
+	}
+	other := beacon{ID: "bystander", Name: "other", Port: 2}
+	followHost(other)
+	if m := currentMode(); m != wifiClient {
+		t.Fatalf("a peer that is not the host ended client mode")
+	}
+	host.Hosting = false
+	followHost(host)
+	if m := currentMode(); m != wifiRouter {
+		t.Fatalf("mode = %s after the host stopped hosting, want %s", m, wifiRouter)
+	}
+}
+
 // A peer heard on both IPv4 and IPv6 link-local keeps its IPv4 address; the
 // IPv6 address takes over only once IPv4 beacons stop (a hotspot without DHCP).
 func TestPeerPrefersIPv4(t *testing.T) {

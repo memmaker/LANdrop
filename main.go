@@ -39,6 +39,8 @@ type beacon struct {
 	Name string `json:"name"`
 	Port int    `json:"port"`
 	Host bool   `json:"host,omitempty"` // can host a hotspot
+	// Hosting: is hosting a hotspot right now.
+	Hosting bool `json:"hosting,omitempty"`
 }
 
 type header struct {
@@ -311,6 +313,16 @@ func main() {
 	go discover()
 	go readBeacons(beacons)
 	go watchStalls()
+	go restoreMode()
+	// A host that left the router for its hotspot must not stay that way with
+	// the window gone.
+	a.Lifecycle().SetOnStopped(func() {
+		if platform.leavesRouter && currentMode() == wifiHost {
+			if err := platform.stop(); err != nil {
+				fmt.Fprintln(os.Stderr, "stop hotspot:", err)
+			}
+		}
+	})
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -622,6 +634,7 @@ func readBeacons(c *net.UDPConn) {
 		var b beacon
 		if json.Unmarshal(buf[:n], &b) == nil && b.ID != self.ID {
 			heard(b, from)
+			followHost(b)
 		}
 	}
 }
