@@ -42,18 +42,31 @@ type hotspotInvite struct {
 // hotspotOS is the platform's Wi-Fi control; tests swap it for a fake.
 type hotspotOS struct {
 	canHost bool
-	start   func() (hotspotCreds, error) // turn the hotspot on
-	stop    func() error                 // turn it off
-	join    func(hotspotCreds) error     // connect this machine's Wi-Fi to a hotspot
+	// leavesRouter: hosting takes this machine off the router's network (macOS).
+	leavesRouter bool
+	creds        func() (hotspotCreds, error) // the SSID and key the hotspot will use
+	start        func(hotspotCreds) error     // turn the hotspot on
+	stop         func() error                 // turn it off
+	join         func(hotspotCreds) error     // ask this machine's Wi-Fi to connect to a hotspot
+	forget       func(hotspotCreds) error     // optional: remove what join left in the system's Wi-Fi settings
+	// linkLocal: discover peers over IPv6 link-local on this interface. Needed
+	// where a hotspot hands out no IPv4 addresses (a Mac's).
+	linkLocal func(ifname string) bool
 }
 
-// How long a client waits to see the host on the hotspot network after joining.
-const hotspotJoinTimeout = 45 * time.Second
+// How long a client keeps trying to reach the host on the hotspot, and how
+// often it asks its Wi-Fi to join again: the invite arrives before the hotspot
+// is on the air.
+var ( // vars: tests shorten them
+	hotspotJoinTimeout = 90 * time.Second
+	hotspotJoinRetry   = 15 * time.Second
+)
 
 var (
 	wifiMu      sync.Mutex // held for a whole mode change; they take seconds
 	mode        = wifiRouter
-	hotspotHost string // peer ID of the host, while wifiClient
+	hotspotHost string       // peer ID of the host, while wifiClient
+	joined      hotspotCreds // the hotspot this machine joined, while wifiClient; guarded by wifiMu
 
 	onWifiMode = func(wifiMode) {} // GUI hook
 )
@@ -69,56 +82,65 @@ func setMode(m wifiMode, host string) {
 }
 
 // toggleHotspot is the Hotspot button: it turns hotspot mode on or off for the
-// whole LAN, from any machine. preferred is the peer selected in the list, if any.
-func toggleHotspot(preferred *peer) error {
+// whole LAN, from any machine. Turning it on, the machine named by host hosts;
+// nil means this machine if it can, else the first peer that can.
+func toggleHotspot(host *peer) error {
 	mu.Lock()
-	m, host := mode, hotspotHost
+	m, current := mode, hotspotHost
 	mu.Unlock()
 	switch m {
 	case wifiHost:
 		return unhostHotspot()
 	case wifiClient:
-		p, err := findPeer(host)
+		p, err := findPeer(current)
 		if err != nil { // host is gone; so is its hotspot
 			setMode(wifiRouter, "")
 			return nil
 		}
 		return askHotspot(p, opHotspotStop, nil)
 	}
+	if host != nil {
+		return askHotspot(host, opHotspotHost, nil)
+	}
 	if platform.canHost {
 		return hostHotspot()
-	}
-	if preferred != nil && preferred.Host {
-		return askHotspot(preferred, opHotspotHost, nil)
 	}
 	for _, p := range sortedPeers() {
 		if p.Host {
 			return askHotspot(p, opHotspotHost, nil)
 		}
 	}
-	return fmt.Errorf("no machine on the LAN can host a hotspot (it needs a Windows peer)")
+	return fmt.Errorf("no machine on the LAN can host a hotspot")
 }
 
-// hostHotspot turns the hotspot on and invites every known peer.
+// hostHotspot invites every known peer, then turns the hotspot on. The invites
+// go first because a host that leaves the router cannot reach anyone afterwards;
+// clients keep trying to join until the hotspot is on the air.
 func hostHotspot() error {
 	wifiMu.Lock()
 	defer wifiMu.Unlock()
 	if currentMode() != wifiRouter {
 		return fmt.Errorf("already in %s mode", currentMode())
 	}
-	creds, err := platform.start()
+	creds, err := platform.creds()
 	if err != nil {
-		return fmt.Errorf("start hotspot: %w", err)
+		return fmt.Errorf("hotspot settings: %w", err)
 	}
-	setMode(wifiHost, "")
 	mu.Lock()
 	id := self.ID
 	mu.Unlock()
 	// ponytail: only peers known right now are invited; re-invite on a timer if latecomers matter
 	for _, p := range sortedPeers() {
 		if err := askHotspot(p, opHotspotJoin, hotspotInvite{hotspotCreds: creds, Host: id}); err != nil {
-			appendLog(fmt.Sprintf("%s did not join the hotspot: %v", p.Name, err))
+			appendLog(fmt.Sprintf("%s will not join the hotspot: %v", p.Name, err))
 		}
+	}
+	if err := platform.start(creds); err != nil {
+		return fmt.Errorf("start hotspot: %w", err) // invited clients give up after hotspotJoinTimeout
+	}
+	setMode(wifiHost, "")
+	if platform.leavesRouter {
+		interruptTransfers() // they resume over the hotspot
 	}
 	return nil
 }
@@ -206,6 +228,11 @@ func handleHotspot(c net.Conn, h header) {
 		if currentMode() == wifiClient {
 			interruptTransfers() // they resume over the router
 			setMode(wifiRouter, "")
+			if platform.forget != nil {
+				if err := platform.forget(joined); err != nil {
+					appendLog("error: " + err.Error())
+				}
+			}
 		}
 	default:
 		reply(ctrlResp{Err: "unknown op: " + h.Op})
@@ -223,17 +250,23 @@ func joinHotspot(inv hotspotInvite) error {
 	}
 	routerAddr := host.Addr
 	interruptTransfers() // they resume over the hotspot
-	if err := platform.join(inv.hotspotCreds); err != nil {
-		return fmt.Errorf("join hotspot %q: %w", inv.SSID, err)
-	}
+	var asked time.Time
+	var joinErr error
 	for deadline := time.Now().Add(hotspotJoinTimeout); ; time.Sleep(500 * time.Millisecond) {
 		if p, err := findPeer(inv.Host); err == nil && p.Addr != routerAddr {
+			joined = inv.hotspotCreds
 			setMode(wifiClient, inv.Host)
 			interruptTransfers() // any that reconnected over the router while Wi-Fi was switching
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("joined hotspot %q but %s is not visible on it", inv.SSID, host.Name)
+			return fmt.Errorf("%s is not visible on hotspot %q (last join attempt: %v)", host.Name, inv.SSID, joinErr)
+		}
+		if time.Since(asked) > hotspotJoinRetry {
+			asked = time.Now()
+			if joinErr = platform.join(inv.hotspotCreds); joinErr != nil {
+				appendLog(fmt.Sprintf("joining hotspot %q: %v", inv.SSID, joinErr))
+			}
 		}
 	}
 }

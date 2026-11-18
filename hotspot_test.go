@@ -118,8 +118,19 @@ func TestHotspotInviteNeedsPassphrase(t *testing.T) {
 	self.Name = "tester"
 	joined := make(chan hotspotCreds, 1)
 	real := platform
-	platform = hotspotOS{join: func(c hotspotCreds) error { joined <- c; return fmt.Errorf("fake: no Wi-Fi in tests") }}
-	t.Cleanup(func() { platform = real })
+	platform = hotspotOS{join: func(c hotspotCreds) error {
+		select {
+		case joined <- c:
+		default: // a retry
+		}
+		return fmt.Errorf("fake: no Wi-Fi in tests")
+	}}
+	hotspotJoinTimeout = 300 * time.Millisecond
+	t.Cleanup(func() {
+		wifiMu.Lock() // the join attempt has ended
+		platform, hotspotJoinTimeout = real, 90*time.Second
+		wifiMu.Unlock()
+	})
 
 	p := ctrlListener(t)
 	p.ID = "host-peer"
@@ -157,6 +168,32 @@ func TestHotspotInviteNeedsPassphrase(t *testing.T) {
 		t.Fatal("accepted invite did not join the hotspot")
 	}
 	if m := currentMode(); m != wifiRouter {
-		t.Fatalf("failed join left mode %s, want %s", m, wifiRouter)
+		t.Fatalf("join in progress shows mode %s, want %s until the host is reached", m, wifiRouter)
+	}
+}
+
+// A peer heard on both IPv4 and IPv6 link-local keeps its IPv4 address; the
+// IPv6 address takes over only once IPv4 beacons stop (a hotspot without DHCP).
+func TestPeerPrefersIPv4(t *testing.T) {
+	b := beacon{ID: "dual-peer", Name: "dual", Port: 1}
+	t.Cleanup(func() { mu.Lock(); delete(peers, b.ID); mu.Unlock() })
+	v4 := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 7)}
+	v6 := &net.UDPAddr{IP: net.ParseIP("fe80::1"), Zone: "en0"}
+
+	heard(b, v4)
+	heard(b, v6)
+	if p, _ := findPeer(b.ID); p.Addr != "10.0.0.7" {
+		t.Fatalf("addr = %s, want the IPv4 address while it is fresh", p.Addr)
+	}
+	mu.Lock()
+	peers[b.ID].Seen4 = time.Now().Add(-2 * ipv4Fresh) // IPv4 beacons stopped
+	mu.Unlock()
+	heard(b, v6)
+	if p, _ := findPeer(b.ID); p.Addr != "fe80::1%en0" {
+		t.Fatalf("addr = %s, want the IPv6 link-local address with its zone", p.Addr)
+	}
+	heard(b, v4)
+	if p, _ := findPeer(b.ID); p.Addr != "10.0.0.7" {
+		t.Fatalf("addr = %s, want IPv4 again once it is back", p.Addr)
 	}
 }

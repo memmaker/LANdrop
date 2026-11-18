@@ -8,17 +8,27 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
 	"unicode/utf16"
 )
 
-var platform = hotspotOS{canHost: true, start: startHotspot, stop: stopHotspot, join: joinHotspotOS}
+var platform = hotspotOS{
+	canHost:   true,
+	creds:     func() (hotspotCreds, error) { return tether("config") },
+	start:     func(hotspotCreds) error { _, err := tether("start"); return err },
+	stop:      func() error { _, err := tether("stop"); return err },
+	join:      joinHotspotOS,
+	forget:    forgetHotspotOS,
+	linkLocal: func(string) bool { return true },
+}
 
-// tetherScript starts or stops tethering ($env:LANDROP_TETHER) and prints the
-// access point's credentials as JSON.
+// tetherScript starts or stops tethering, or does neither ("config"), as
+// $env:LANDROP_TETHER says, and prints the access point's credentials as JSON.
 const tetherScript = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -30,10 +40,12 @@ try {
   $conn = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
   if ($null -eq $conn) { throw 'no internet connection to share' }
   $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($conn)
-  if ($env:LANDROP_TETHER -eq 'start') { $op = $mgr.StartTetheringAsync() } else { $op = $mgr.StopTetheringAsync() }
-  $task = $asTask.MakeGenericMethod($resultType).Invoke($null, @($op))
-  $task.Wait(-1) | Out-Null
-  if ("$($task.Result.Status)" -ne 'Success') { throw "$($task.Result.Status) $($task.Result.AdditionalErrorMessage)" }
+  if ($env:LANDROP_TETHER -ne 'config') {
+    if ($env:LANDROP_TETHER -eq 'start') { $op = $mgr.StartTetheringAsync() } else { $op = $mgr.StopTetheringAsync() }
+    $task = $asTask.MakeGenericMethod($resultType).Invoke($null, @($op))
+    $task.Wait(-1) | Out-Null
+    if ("$($task.Result.Status)" -ne 'Success') { throw "$($task.Result.Status) $($task.Result.AdditionalErrorMessage)" }
+  }
   $cfg = $mgr.GetCurrentAccessPointConfiguration()
   @{ssid = $cfg.Ssid; key = $cfg.Passphrase} | ConvertTo-Json -Compress
 } catch { [Console]::Error.WriteLine($_); exit 1 }
@@ -61,12 +73,63 @@ func tether(action string) (hotspotCreds, error) {
 	return c, nil
 }
 
-func startHotspot() (hotspotCreds, error) { return tether("start") }
+// wlanProfile is a one-off profile for a hotspot: WPA2 with a passphrase;
+// manual, so Windows never joins it by itself; and nonBroadcast, so Windows
+// probes for it instead of waiting for its next scan to list it.
+const wlanProfile = `<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+  <name>%[1]s</name>
+  <SSIDConfig><SSID><name>%[1]s</name></SSID><nonBroadcast>true</nonBroadcast></SSIDConfig>
+  <connectionType>ESS</connectionType>
+  <connectionMode>manual</connectionMode>
+  <MSM><security>
+    <authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption>
+    <sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>%[2]s</keyMaterial></sharedKey>
+  </security></MSM>
+</WLANProfile>
+`
 
-func stopHotspot() error { _, err := tether("stop"); return err }
+// joinHotspotOS connects Wi-Fi to the hotspot through a temporary profile.
+// "netsh wlan connect" only submits the request, so the caller confirms by
+// finding the host on the new network. When the hotspot goes away, Windows
+// returns to its own auto-connect network.
+func joinHotspotOS(c hotspotCreds) error {
+	var ssid, key bytes.Buffer
+	xml.EscapeText(&ssid, []byte(c.SSID))
+	xml.EscapeText(&key, []byte(c.Key))
+	f, err := os.CreateTemp("", "landrop-wlan-*.xml")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = fmt.Fprintf(f, wlanProfile, ssid.String(), key.String())
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	for _, args := range [][]string{
+		{"wlan", "add", "profile", "filename=" + f.Name(), "user=current"},
+		{"wlan", "connect", "name=" + c.SSID},
+	} {
+		if err := netsh(args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-// ponytail: Windows cannot join a hotspot yet; add a netsh wlan profile+connect
-// here once there is a second Windows machine to test against.
-func joinHotspotOS(hotspotCreds) error {
-	return fmt.Errorf("joining a hotspot is not supported on Windows yet")
+// forgetHotspotOS removes the hotspot's profile again.
+func forgetHotspotOS(c hotspotCreds) error {
+	return netsh("wlan", "delete", "profile", "name="+c.SSID)
+}
+
+func netsh(args ...string) error {
+	cmd := exec.Command("netsh", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("netsh %s: %w: %s", strings.Join(args[:3], " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }

@@ -72,7 +72,8 @@ type logOut struct {
 }
 
 type hotspotIn struct {
-	On bool `json:"on" jsonschema:"true = move the LAN to hotspot mode, false = back to router mode"`
+	On   bool   `json:"on" jsonschema:"true = move the LAN to hotspot mode, false = back to router mode"`
+	Host string `json:"host,omitempty" jsonschema:"peer id or display name of the machine that should host; empty = this (gateway) machine if it can, else the first peer that can"`
 }
 
 type sendIn struct {
@@ -145,10 +146,18 @@ func startMCP() {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "hotspot",
-		Description: "Press the Hotspot button of this machine: move every LANdrop machine onto a direct Wi-Fi link (on) or back to the router (off). The switch takes several seconds; poll status for wifi_mode."},
+		Description: "Move every LANdrop machine onto a direct Wi-Fi link (on) or back to the router (off). The switch takes several seconds; poll status for wifi_mode. A Windows host keeps its router connection and shares its internet. A macOS host leaves the router: this machine is then offline to everything but the hotspot, including the internet, until hotspot mode is turned off."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in hotspotIn) (*mcp.CallToolResult, status, error) {
 			if in.On == (currentMode() == wifiRouter) {
-				if err := toggleHotspot(nil); err != nil {
+				var host *peer
+				if in.On && in.Host != "" {
+					p, err := findPeer(in.Host)
+					if err != nil {
+						return nil, status{}, err
+					}
+					host = p
+				}
+				if err := toggleHotspot(host); err != nil {
 					return nil, status{}, err
 				}
 			}

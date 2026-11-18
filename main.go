@@ -23,12 +23,16 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 )
 
 //go:embed Icon.png
 var iconPNG []byte
 
-const mcastAddr = "239.77.77.77:7777"
+const (
+	mcastAddr  = "239.77.77.77:7777"
+	mcastAddr6 = "[ff02::4c44]:7777" // link-local scope
+)
 
 type beacon struct {
 	ID   string `json:"id"`
@@ -55,8 +59,9 @@ const xferLayout = "2006-01-02_15-04-05"
 
 type peer struct {
 	beacon
-	Addr string
-	Seen time.Time
+	Addr  string    // IPv4, or IPv6 link-local with its zone ("fe80::1%en0")
+	Seen  time.Time // last beacon
+	Seen4 time.Time // last beacon over IPv4
 }
 
 var (
@@ -109,7 +114,7 @@ func listenBoth() (net.Listener, *net.UDPConn) {
 			break
 		}
 		var udp *net.UDPConn
-		if udp, err = net.ListenUDP("udp4", &net.UDPAddr{Port: ln.Addr().(*net.TCPAddr).Port}); err == nil {
+		if udp, err = net.ListenUDP("udp", &net.UDPAddr{Port: ln.Addr().(*net.TCPAddr).Port}); err == nil {
 			return ln, udp
 		}
 		ln.Close() // that port is taken for UDP; try another
@@ -190,13 +195,13 @@ func main() {
 	hotspotLabel := map[wifiMode]string{wifiRouter: "Hotspot", wifiHost: "Stop Hotspot", wifiClient: "Stop Hotspot"}
 	var hotspot *widget.Button
 	hotspot = widget.NewButton(hotspotLabel[wifiRouter], func() {
-		var preferred *peer
-		if p := sortedPeers(); selected >= 0 && selected < len(p) {
-			preferred = p[selected]
+		var host *peer // the selected peer hosts, if it can; else this machine
+		if p := sortedPeers(); selected >= 0 && selected < len(p) && p[selected].Host {
+			host = p[selected]
 		}
 		hotspot.Disable()
 		go func() {
-			if err := toggleHotspot(preferred); err != nil {
+			if err := toggleHotspot(host); err != nil {
 				appendLog("hotspot error: " + err.Error())
 			}
 			fyne.Do(hotspot.Enable)
@@ -371,12 +376,15 @@ func lastLog(n int) []string {
 	return append([]string{}, logLines[len(logLines)-n:]...)
 }
 
-// lanIface is one network a machine is on: an interface and its IPv4 address.
+// lanIface is one network a machine is on: an interface and its address there.
 // A machine can be on several at once (a hotspot host is on the router's
 // network and its own), and they come and go, so discovery follows them.
+// IPv4 is the normal case; v6 entries are IPv6 link-local, for links that hand
+// out no IPv4 address.
 type lanIface struct {
 	ifi net.Interface
 	ip  string
+	v6  bool
 }
 
 func lanIfaces() []lanIface {
@@ -391,12 +399,25 @@ func lanIfaces() []lanIface {
 		if ifi.Flags&want != want || ifi.Flags&skip != 0 {
 			continue
 		}
+		var ip4, ip6 string
 		addrs, _ := ifi.Addrs()
 		for _, a := range addrs {
-			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLinkLocalUnicast() {
-				out = append(out, lanIface{ifi, n.IP.String()})
-				break
+			n, ok := a.(*net.IPNet)
+			if !ok {
+				continue
 			}
+			switch linkLocal := n.IP.IsLinkLocalUnicast(); {
+			case n.IP.To4() != nil && !linkLocal && ip4 == "":
+				ip4 = n.IP.String()
+			case n.IP.To4() == nil && linkLocal && ip6 == "":
+				ip6 = n.IP.String()
+			}
+		}
+		if ip4 != "" {
+			out = append(out, lanIface{ifi, ip4, false})
+		}
+		if ip6 != "" && platform.linkLocal != nil && platform.linkLocal(ifi.Name) {
+			out = append(out, lanIface{ifi, ip6, true})
 		}
 	}
 	return out
@@ -421,41 +442,104 @@ func (l errLog) note(key string, err error) {
 	}
 }
 
+func (l lanIface) family() string {
+	if l.v6 {
+		return "IPv6"
+	}
+	return "IPv4"
+}
+
 // announce sends our beacon every 2s: multicast on every network we are on, so
 // new peers find us, and directly to every peer we already know. The direct
 // copy keeps peers together when a router stops forwarding multicast for a
 // while, which Wi-Fi routers do after a machine re-joins.
 func announce() {
-	group, _ := net.ResolveUDPAddr("udp4", mcastAddr)
-	c, err := net.ListenPacket("udp4", ":0")
+	group4, _ := net.ResolveUDPAddr("udp4", mcastAddr)
+	group6, _ := net.ResolveUDPAddr("udp6", mcastAddr6)
+	c4, err := net.ListenPacket("udp4", ":0")
 	if err != nil {
 		appendLog("multicast error: " + err.Error())
 		return
 	}
-	pc := ipv4.NewPacketConn(c)
+	c6, err := net.ListenPacket("udp6", ":0")
+	if err != nil {
+		appendLog("multicast error: " + err.Error())
+		return
+	}
+	pc4, pc6 := ipv4.NewPacketConn(c4), ipv6.NewPacketConn(c6)
 	errs := errLog{}
 	for ; ; time.Sleep(2 * time.Second) {
 		mu.Lock()
 		b, _ := json.Marshal(self)
 		mu.Unlock()
 		for _, l := range lanIfaces() {
-			err := pc.SetMulticastInterface(&l.ifi)
-			if err == nil {
-				_, err = pc.WriteTo(b, nil, group)
+			var err error
+			if l.v6 {
+				if err = pc6.SetMulticastInterface(&l.ifi); err == nil {
+					_, err = c6.WriteTo(b, &net.UDPAddr{IP: group6.IP, Port: group6.Port, Zone: l.ifi.Name})
+				}
+			} else if err = pc4.SetMulticastInterface(&l.ifi); err == nil {
+				_, err = c4.WriteTo(b, group4)
 			}
-			errs.note("announce on "+l.ifi.Name, err)
+			errs.note("announce on "+l.ifi.Name+" ("+l.family()+")", err)
+		}
+		direct := func(addr string) error {
+			to, err := net.ResolveUDPAddr("udp", addr)
+			if err != nil {
+				return err
+			}
+			if to.IP.To4() != nil {
+				_, err = c4.WriteTo(b, to)
+			} else {
+				_, err = c6.WriteTo(b, to)
+			}
+			return err
 		}
 		for _, p := range sortedPeers() {
-			_, err := c.WriteTo(b, &net.UDPAddr{IP: net.ParseIP(p.Addr), Port: p.Port})
-			errs.note("beacon to "+p.Name, err)
+			errs.note("beacon to "+p.Name, direct(net.JoinHostPort(p.Addr, fmt.Sprint(p.Port))))
+		}
+		for _, addr := range formerAddrs() {
+			direct(addr) // a guess at where a lost peer may be again; failing is the normal case
 		}
 	}
+}
+
+// Addresses where peers were reachable until recently. A peer that changes
+// network (hotspot mode on or off) comes back at one of them, and a beacon sent
+// straight there finds it without waiting for the router's multicast.
+const formerKeep = 5 * time.Minute
+
+var former = map[string]time.Time{} // "host:port" -> when to forget it; guarded by mu
+
+// rememberAddr must be called with mu held.
+func rememberAddr(p *peer) {
+	former[net.JoinHostPort(p.Addr, fmt.Sprint(p.Port))] = time.Now().Add(formerKeep)
+}
+
+func formerAddrs() []string {
+	mu.Lock()
+	defer mu.Unlock()
+	current := map[string]bool{}
+	for _, p := range peers {
+		current[net.JoinHostPort(p.Addr, fmt.Sprint(p.Port))] = true
+	}
+	var out []string
+	for addr, until := range former {
+		switch {
+		case time.Now().After(until):
+			delete(former, addr)
+		case !current[addr]:
+			out = append(out, addr)
+		}
+	}
+	return out
 }
 
 // discover listens for beacons on every network we are on; peers unseen for 7s
 // are dropped.
 func discover() {
-	group, _ := net.ResolveUDPAddr("udp4", mcastAddr)
+	group4, _ := net.ResolveUDPAddr("udp4", mcastAddr)
+	group6, _ := net.ResolveUDPAddr("udp6", mcastAddr6)
 	type network struct { // a new address on an interface means a new network
 		name string
 		ip   string
@@ -470,8 +554,14 @@ func discover() {
 			if listening[key] != nil {
 				continue
 			}
-			c, err := net.ListenMulticastUDP("udp4", &l.ifi, group)
-			errs.note("listen on "+l.ifi.Name, err)
+			var c *net.UDPConn
+			var err error
+			if l.v6 {
+				c, err = net.ListenMulticastUDP("udp6", &l.ifi, group6)
+			} else {
+				c, err = net.ListenMulticastUDP("udp4", &l.ifi, group4)
+			}
+			errs.note("listen on "+l.ifi.Name+" ("+l.family()+")", err)
 			if err != nil {
 				continue
 			}
@@ -487,6 +577,7 @@ func discover() {
 		mu.Lock()
 		for id, p := range peers {
 			if time.Since(p.Seen) > 7*time.Second {
+				rememberAddr(p)
 				delete(peers, id)
 			}
 		}
@@ -506,11 +597,36 @@ func readBeacons(c *net.UDPConn) {
 		}
 		var b beacon
 		if json.Unmarshal(buf[:n], &b) == nil && b.ID != self.ID {
-			mu.Lock()
-			peers[b.ID] = &peer{beacon: b, Addr: from.IP.String(), Seen: time.Now()}
-			mu.Unlock()
+			heard(b, from)
 		}
 	}
+}
+
+// A peer heard over IPv4 this recently keeps its IPv4 address even when its
+// IPv6 beacons arrive too.
+const ipv4Fresh = 5 * time.Second
+
+// heard records a beacon from a peer. IPv4 wins while it works; the IPv6
+// link-local address takes over only when the peer is no longer heard on IPv4.
+func heard(b beacon, from *net.UDPAddr) {
+	now := time.Now()
+	p := &peer{beacon: b, Addr: from.IP.String(), Seen: now}
+	mu.Lock()
+	defer mu.Unlock()
+	if from.IP.To4() != nil {
+		p.Seen4 = now
+	} else {
+		if from.Zone != "" {
+			p.Addr += "%" + from.Zone
+		}
+		if old := peers[b.ID]; old != nil && now.Sub(old.Seen4) < ipv4Fresh {
+			p.Addr, p.Seen4 = old.Addr, old.Seen4
+		}
+	}
+	if old := peers[b.ID]; old != nil && old.Addr != p.Addr {
+		rememberAddr(old)
+	}
+	peers[b.ID] = p
 }
 
 // progress is one transfer: a row (label, bar, cancel) that writes through to w.
