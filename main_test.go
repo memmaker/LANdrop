@@ -42,6 +42,31 @@ func TestFileRoundTrip(t *testing.T) {
 	}
 }
 
+// A beacon sent straight to a machine (not multicast) must register the sender
+// as a peer at the address it came from.
+func TestDirectBeacon(t *testing.T) {
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	go readBeacons(c)
+	out, _ := net.Dial("udp4", c.LocalAddr().String())
+	defer out.Close()
+	out.Write([]byte(`{"id":"direct-peer","name":"direct","port":4242}`))
+	t.Cleanup(func() { mu.Lock(); delete(peers, "direct-peer"); mu.Unlock() })
+	for i := 0; i < 100; i++ {
+		if p, err := findPeer("direct-peer"); err == nil {
+			if p.Addr != "127.0.0.1" || p.Port != 4242 {
+				t.Fatalf("peer = %+v", p)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("direct beacon did not register the peer")
+}
+
 func TestHumanBytes(t *testing.T) {
 	for in, want := range map[float64]string{512: "512.0 B", 1500: "1.5 KB", 12.3e6: "12.3 MB", 2e9: "2.0 GB"} {
 		if got := humanBytes(in); got != want {

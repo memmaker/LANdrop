@@ -98,14 +98,30 @@ func setControlled(s string) {
 	})
 }
 
+// listenBoth opens the TCP listener and a UDP socket on the same port, so the
+// one port in our beacon reaches both: TCP for requests, UDP for the beacons
+// peers send us directly.
+func listenBoth() (net.Listener, *net.UDPConn) {
+	var err error
+	for try := 0; try < 20; try++ {
+		var ln net.Listener
+		if ln, err = net.Listen("tcp", ":0"); err != nil {
+			break
+		}
+		var udp *net.UDPConn
+		if udp, err = net.ListenUDP("udp4", &net.UDPAddr{Port: ln.Addr().(*net.TCPAddr).Port}); err == nil {
+			return ln, udp
+		}
+		ln.Close() // that port is taken for UDP; try another
+	}
+	panic(err)
+}
+
 func main() {
 	host, _ := os.Hostname()
 	self = beacon{ID: fmt.Sprintf("%s-%d", host, os.Getpid()), Name: host, Host: platform.canHost}
 
-	ln, err := net.Listen("tcp", ":0")
-	if err != nil {
-		panic(err)
-	}
+	ln, beacons := listenBoth()
 	self.Port = ln.Addr().(*net.TCPAddr).Port
 
 	a := app.New()
@@ -264,6 +280,7 @@ func main() {
 
 	go announce()
 	go discover()
+	go readBeacons(beacons)
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -403,7 +420,10 @@ func (l errLog) note(key string, err error) {
 	}
 }
 
-// announce multicasts our beacon every 2s on every network we are on.
+// announce sends our beacon every 2s: multicast on every network we are on, so
+// new peers find us, and directly to every peer we already know. The direct
+// copy keeps peers together when a router stops forwarding multicast for a
+// while, which Wi-Fi routers do after a machine re-joins.
 func announce() {
 	group, _ := net.ResolveUDPAddr("udp4", mcastAddr)
 	c, err := net.ListenPacket("udp4", ":0")
@@ -423,6 +443,10 @@ func announce() {
 				_, err = pc.WriteTo(b, nil, group)
 			}
 			errs.note("announce on "+l.ifi.Name, err)
+		}
+		for _, p := range sortedPeers() {
+			_, err := c.WriteTo(b, &net.UDPAddr{IP: net.ParseIP(p.Addr), Port: p.Port})
+			errs.note("beacon to "+p.Name, err)
 		}
 	}
 }
