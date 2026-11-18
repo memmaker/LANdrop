@@ -28,7 +28,8 @@ running app serves an MCP server on `http://127.0.0.1:7788` (localhost only,
 never reachable from the network). Point any MCP-capable agent at that URL.
 
 Tools: `list_peers`, `status` (running transfers and exec jobs of this machine
-or a peer), `exec` (run a shell command), `launch_app`, `screenshot`,
+or a peer), `hotspot` (switch the LAN to hotspot mode or back), `send_file`
+(resumable send to a peer's Downloads), `exec` (run a shell command), `launch_app`, `screenshot`,
 `send_input` (type text or press a key/chord), `put_file` and `get_file` (copy a
 file to or from a peer at an explicit path). Installing software is `exec` with
 `winget`/`brew`, optionally after `put_file` of an installer.

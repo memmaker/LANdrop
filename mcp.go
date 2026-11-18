@@ -7,6 +7,9 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -59,6 +62,15 @@ type statusIn struct {
 	Peer string `json:"peer,omitempty" jsonschema:"peer id or display name, from list_peers; empty = this (gateway) machine"`
 }
 
+type hotspotIn struct {
+	On bool `json:"on" jsonschema:"true = move the LAN to hotspot mode, false = back to router mode"`
+}
+
+type sendIn struct {
+	Peer  string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	Local string `json:"local" jsonschema:"file path on this (gateway) machine"`
+}
+
 type listOut struct {
 	Peers []peerInfo `json:"peers"`
 }
@@ -95,6 +107,31 @@ func startMCP() {
 				return nil, status{}, fmt.Errorf("%s", r.Err)
 			}
 			return nil, *r.Stat, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "hotspot",
+		Description: "Press the Hotspot button of this machine: move every LANdrop machine onto a direct Wi-Fi link (on) or back to the router (off). The switch takes several seconds; poll status for wifi_mode."},
+		func(_ context.Context, _ *mcp.CallToolRequest, in hotspotIn) (*mcp.CallToolResult, status, error) {
+			if in.On == (currentMode() == wifiRouter) {
+				if err := toggleHotspot(nil); err != nil {
+					return nil, status{}, err
+				}
+			}
+			return nil, snapshot(), nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "send_file",
+		Description: "Send a file to a peer's Downloads folder, like dropping it on the window: resumable, and it survives a Wi-Fi mode switch. Returns at once; poll status for progress."},
+		func(_ context.Context, _ *mcp.CallToolRequest, in sendIn) (*mcp.CallToolResult, status, error) {
+			p, err := findPeer(in.Peer)
+			if err != nil {
+				return nil, status{}, err
+			}
+			if st, err := os.Stat(in.Local); err != nil || !st.Mode().IsRegular() {
+				return nil, status{}, fmt.Errorf("not a regular file: %s", in.Local)
+			}
+			go sendPath(p, in.Local, filepath.Base(in.Local), time.Now().Format(xferLayout))
+			return nil, snapshot(), nil
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "exec",
