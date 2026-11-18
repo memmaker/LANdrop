@@ -251,6 +251,7 @@ func main() {
 	var remote *widget.Check
 	ctrlStatus.Truncation = fyne.TextTruncateEllipsis
 	warn := widget.NewLabel("⚠ Remote control is ON — agents with the passphrase can control this machine")
+	warn.Truncation = fyne.TextTruncateEllipsis
 	kill := widget.NewButton("Kill switch", func() {
 		n := killAll()
 		mu.Lock()
@@ -261,7 +262,8 @@ func main() {
 		appendLog(fmt.Sprintf("KILL SWITCH: remote control off, cancelled %d running command(s)", n))
 	})
 	kill.Importance = widget.DangerImportance
-	banner := container.NewBorder(nil, nil, warn, kill, ctrlStatus)
+	// The running op gets its own line: beside the warning it had no room left.
+	banner := container.NewVBox(container.NewBorder(nil, nil, nil, kill, warn), ctrlStatus)
 	setBanner := func(on bool) {
 		if on {
 			banner.Show()
