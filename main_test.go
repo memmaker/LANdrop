@@ -92,3 +92,19 @@ func TestHumanBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestPeerLabelShowsFreeSpace(t *testing.T) {
+	free, err := freeBytes(downloadsDir())
+	if err != nil || free == 0 {
+		t.Fatalf("freeBytes: %d, %v", free, err)
+	}
+	p := peer{beacon: beacon{Name: "A"}, Addr: "1.2.3.4"}
+	if got := p.label(); got != "A (1.2.3.4)" {
+		t.Errorf("peer without free space: %q", got)
+	}
+	n := uint64(260_100_000_000)
+	p.Free = &n
+	if got := p.label(); got != "A (1.2.3.4) · 260.1 GB free" {
+		t.Errorf("peer with free space: %q", got)
+	}
+}

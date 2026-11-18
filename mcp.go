@@ -17,9 +17,10 @@ import (
 const mcpAddr = "127.0.0.1:7788"
 
 type peerInfo struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Addr string `json:"addr"`
+	ID   string  `json:"id"`
+	Name string  `json:"name"`
+	Addr string  `json:"addr"`
+	Free *uint64 `json:"free_bytes,omitempty" jsonschema:"bytes left where received files land; absent if the peer does not say"`
 }
 
 type execIn struct {
@@ -94,7 +95,7 @@ func startMCP() {
 		func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listOut, error) {
 			out := listOut{Peers: []peerInfo{}}
 			for _, p := range sortedPeers() {
-				out.Peers = append(out.Peers, peerInfo{ID: p.ID, Name: p.Name, Addr: p.Addr})
+				out.Peers = append(out.Peers, peerInfo{ID: p.ID, Name: p.Name, Addr: p.Addr, Free: p.Free})
 			}
 			return nil, out, nil
 		})

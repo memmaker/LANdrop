@@ -41,6 +41,25 @@ type beacon struct {
 	Host bool   `json:"host,omitempty"` // can host a hotspot
 	// Hosting: is hosting a hotspot right now.
 	Hosting bool `json:"hosting,omitempty"`
+	// Free: bytes left where received files land. nil: the peer does not say.
+	Free *uint64 `json:"free,omitempty"`
+}
+
+// label is the peer's line in the peer list.
+func (p *peer) label() string {
+	s := p.Name + " (" + p.Addr + ")"
+	if p.Free != nil {
+		s += " · " + humanBytes(float64(*p.Free)) + " free"
+	}
+	return s
+}
+
+// downloadsDir is where received files land.
+func downloadsDir() string {
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, "Downloads")
+	os.MkdirAll(dir, 0o755)
+	return dir
 }
 
 type header struct {
@@ -164,7 +183,7 @@ func main() {
 		},
 		func(i widget.ListItemID, o fyne.CanvasObject) {
 			if p := sortedPeers(); i < len(p) {
-				o.(*widget.Label).SetText(p[i].Name + " (" + p[i].Addr + ")")
+				o.(*widget.Label).SetText(p[i].label())
 			}
 		})
 	peerList.OnSelected = func(i widget.ListItemID) { selected = i }
@@ -507,7 +526,12 @@ func announce() {
 	pc4, pc6 := ipv4.NewPacketConn(c4), ipv6.NewPacketConn(c6)
 	errs := errLog{}
 	for ; ; time.Sleep(2 * time.Second) {
+		free, err := freeBytes(downloadsDir())
+		errs.note("free disk space", err)
 		mu.Lock()
+		if self.Free = &free; err != nil {
+			self.Free = nil
+		}
 		b, _ := json.Marshal(self)
 		mu.Unlock()
 		for _, l := range lanIfaces() {
@@ -900,9 +924,7 @@ func handle(c net.Conn) {
 	case "hotspot":
 		handleHotspot(c, h)
 	case "file":
-		dir, _ := os.UserHomeDir()
-		dir = filepath.Join(dir, "Downloads")
-		os.MkdirAll(dir, 0o755)
+		dir := downloadsDir()
 		name := filepath.Clean(filepath.FromSlash(h.Name)) // trust boundary: must stay inside Downloads
 		if name == "." || name == "" || h.Size < 0 || filepath.IsAbs(name) || strings.HasPrefix(name, "..") {
 			name = filepath.Base(h.Name)
