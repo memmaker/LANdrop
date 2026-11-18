@@ -17,10 +17,13 @@ import (
 const mcpAddr = "127.0.0.1:7788"
 
 type peerInfo struct {
-	ID   string  `json:"id"`
-	Name string  `json:"name"`
-	Addr string  `json:"addr"`
-	Free *uint64 `json:"free_bytes,omitempty" jsonschema:"bytes left where received files land; absent if the peer does not say"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Addr string `json:"addr"`
+}
+
+type diskOut struct {
+	Free uint64 `json:"free_bytes"`
 }
 
 type execIn struct {
@@ -95,7 +98,7 @@ func startMCP() {
 		func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listOut, error) {
 			out := listOut{Peers: []peerInfo{}}
 			for _, p := range sortedPeers() {
-				out.Peers = append(out.Peers, peerInfo{ID: p.ID, Name: p.Name, Addr: p.Addr, Free: p.Free})
+				out.Peers = append(out.Peers, peerInfo{ID: p.ID, Name: p.Name, Addr: p.Addr})
 			}
 			return nil, out, nil
 		})
@@ -118,6 +121,21 @@ func startMCP() {
 				return nil, status{}, fmt.Errorf("%s", r.Err)
 			}
 			return nil, *r.Stat, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "disk_free",
+		Description: "Report the free disk space where a machine's received files land (its Downloads folder). Without a peer it reports this machine."},
+		func(_ context.Context, _ *mcp.CallToolRequest, in statusIn) (*mcp.CallToolResult, diskOut, error) {
+			if in.Peer == "" {
+				free, err := freeBytes(downloadsDir())
+				return nil, diskOut{Free: free}, err
+			}
+			p, err := findPeer(in.Peer)
+			if err != nil {
+				return nil, diskOut{}, err
+			}
+			free, err := peerFree(p)
+			return nil, diskOut{Free: free}, err
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "log",

@@ -41,17 +41,20 @@ type beacon struct {
 	Host bool   `json:"host,omitempty"` // can host a hotspot
 	// Hosting: is hosting a hotspot right now.
 	Hosting bool `json:"hosting,omitempty"`
-	// Free: bytes left where received files land. nil: the peer does not say.
-	Free *uint64 `json:"free,omitempty"`
 }
 
-// label is the peer's line in the peer list.
-func (p *peer) label() string {
-	s := p.Name + " (" + p.Addr + ")"
-	if p.Free != nil {
-		s += " · " + humanBytes(float64(*p.Free)) + " free"
+// How often the free disk space in the window title is refreshed.
+const titleRefresh = 5 * time.Second
+
+// showTitle puts this machine's name and its free disk space in the title bar.
+func showTitle(w fyne.Window) {
+	title := "LANdrop - " + myName()
+	if free, err := freeBytes(downloadsDir()); err != nil {
+		title += " · free space: " + err.Error()
+	} else {
+		title += " · " + humanBytes(float64(free)) + " free"
 	}
-	return s
+	w.SetTitle(title)
 }
 
 // downloadsDir is where received files land.
@@ -63,7 +66,7 @@ func downloadsDir() string {
 }
 
 type header struct {
-	Type string `json:"type"` // "chat" | "file" | "control" | "hotspot"
+	Type string `json:"type"` // "chat" | "file" | "control" | "hotspot" | "disk"
 	From string `json:"from"`
 	Text string `json:"text,omitempty"`
 	Name string `json:"name,omitempty"`
@@ -171,19 +174,22 @@ func main() {
 		self.Name = n
 	}
 	w := a.NewWindow("LANdrop - " + self.Name)
+	go func() {
+		for ; ; time.Sleep(titleRefresh) {
+			fyne.Do(func() { showTitle(w) })
+		}
+	}()
 	log.Wrapping = fyne.TextWrapWord
 	log.Selectable = true
 
 	peerList = widget.NewList(
 		func() int { mu.Lock(); defer mu.Unlock(); return len(peers) },
-		func() fyne.CanvasObject {
-			l := widget.NewLabel("")
-			l.Truncation = fyne.TextTruncateEllipsis
-			return l
-		},
+		func() fyne.CanvasObject { return newPeerRow() },
 		func(i widget.ListItemID, o fyne.CanvasObject) {
 			if p := sortedPeers(); i < len(p) {
-				o.(*widget.Label).SetText(p[i].label())
+				r := o.(*peerRow)
+				r.id = p[i].ID
+				r.SetText(p[i].Name)
 			}
 		})
 	peerList.OnSelected = func(i widget.ListItemID) { selected = i }
@@ -205,7 +211,7 @@ func main() {
 			self.Name = n
 			mu.Unlock()
 			a.Preferences().SetString("name", n)
-			w.SetTitle("LANdrop - " + n)
+			showTitle(w)
 			appendLog("you are now \"" + n + "\" (peers update within a few seconds)")
 			msg.SetText("")
 			return
@@ -309,7 +315,7 @@ func main() {
 	split := container.NewHSplit(peerList,
 		container.NewBorder(ctrlBar, container.NewBorder(nil, nil, nil, container.NewHBox(sub, hotspotSlot, sendFile), msg), nil, nil, container.NewBorder(nil, transfers, nil, nil, logScroll)))
 	split.Offset = 0.3
-	w.SetContent(split)
+	w.SetContent(withTooltips(split))
 	w.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
 		p := target(w)
 		if p == nil {
@@ -526,12 +532,7 @@ func announce() {
 	pc4, pc6 := ipv4.NewPacketConn(c4), ipv6.NewPacketConn(c6)
 	errs := errLog{}
 	for ; ; time.Sleep(2 * time.Second) {
-		free, err := freeBytes(downloadsDir())
-		errs.note("free disk space", err)
 		mu.Lock()
-		if self.Free = &free; err != nil {
-			self.Free = nil
-		}
 		b, _ := json.Marshal(self)
 		mu.Unlock()
 		for _, l := range lanIfaces() {
@@ -923,6 +924,8 @@ func handle(c net.Conn) {
 		handleControl(c, r, h)
 	case "hotspot":
 		handleHotspot(c, h)
+	case "disk":
+		handleDisk(c)
 	case "file":
 		dir := downloadsDir()
 		name := filepath.Clean(filepath.FromSlash(h.Name)) // trust boundary: must stay inside Downloads

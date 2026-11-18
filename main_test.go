@@ -93,18 +93,18 @@ func TestHumanBytes(t *testing.T) {
 	}
 }
 
-func TestPeerLabelShowsFreeSpace(t *testing.T) {
-	free, err := freeBytes(downloadsDir())
-	if err != nil || free == 0 {
-		t.Fatalf("freeBytes: %d, %v", free, err)
+// The free space a peer reports over the wire is what the disk says.
+func TestPeerFree(t *testing.T) {
+	want, err := freeBytes(downloadsDir())
+	if err != nil || want == 0 {
+		t.Fatalf("freeBytes: %d, %v", want, err)
 	}
-	p := peer{beacon: beacon{Name: "A"}, Addr: "1.2.3.4"}
-	if got := p.label(); got != "A (1.2.3.4)" {
-		t.Errorf("peer without free space: %q", got)
+	remotePw = "" // needs no passphrase
+	got, err := peerFree(ctrlListener(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	n := uint64(260_100_000_000)
-	p.Free = &n
-	if got := p.label(); got != "A (1.2.3.4) · 260.1 GB free" {
-		t.Errorf("peer with free space: %q", got)
+	if diff := int64(got) - int64(want); diff > 1<<30 || diff < -1<<30 { // other programs write meanwhile
+		t.Errorf("peer reports %d bytes free, disk has %d", got, want)
 	}
 }

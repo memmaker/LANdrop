@@ -62,6 +62,31 @@ type ctrlResp struct {
 	Img  []byte   `json:"img,omitempty"`  // PNG, for screenshot (JSON-encoded as base64)
 	Stat *status  `json:"stat,omitempty"` // for status
 	Log  []string `json:"log,omitempty"`  // for log
+	Free uint64   `json:"free,omitempty"` // for a disk request
+}
+
+// handleDisk answers a "disk" request: the bytes left where received files
+// land. It needs no passphrase; it only tells whether a transfer would fit.
+func handleDisk(c net.Conn) {
+	free, err := freeBytes(downloadsDir())
+	resp := ctrlResp{OK: err == nil, Free: free}
+	if err != nil {
+		resp.Err = err.Error()
+	}
+	b, _ := json.Marshal(resp)
+	c.Write(b)
+}
+
+// peerFree asks p how many bytes are left where its received files land.
+func peerFree(p *peer) (uint64, error) {
+	r, err := request(p, "disk", "", struct{}{})
+	if err != nil {
+		return 0, err
+	}
+	if !r.OK {
+		return 0, fmt.Errorf("%s", r.Err)
+	}
+	return r.Free, nil
 }
 
 // job is one in-flight exec. Every exec registers here so the kill switch can
