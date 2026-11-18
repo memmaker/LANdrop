@@ -70,6 +70,48 @@ func TestResumeReplacesStalledReceiver(t *testing.T) {
 	}
 }
 
+// A send whose peer stops taking bytes without closing (it changed network)
+// must be dropped by the watchdog instead of hanging until TCP gives up.
+func TestStalledSendIsDropped(t *testing.T) {
+	self.Name = "tester"
+	stallTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { stallTimeout = 10 * time.Second })
+	go watchStalls()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() { // a receiver that grants offset 0 and then never reads
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		c.Write([]byte("{\"offset\":0}\n"))
+		time.Sleep(time.Minute)
+	}()
+	p := &peer{Addr: "127.0.0.1", beacon: beacon{Port: ln.Addr().(*net.TCPAddr).Port, Name: "frozen"}}
+
+	src := filepath.Join(t.TempDir(), "src")
+	f, _ := os.Create(src)
+	defer f.Close()
+	size := int64(256 << 20) // far more than the socket buffers hold
+	f.Truncate(size)
+
+	done := make(chan error, 1)
+	go func() { done <- send(p, header{Type: "file", From: "tester", Name: "frozen.bin", Size: size}, f) }()
+	select {
+	case err := <-done:
+		if err == nil || err == errCancelled {
+			t.Fatalf("stalled send returned %v, want a connection error so it retries", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("stalled send was not dropped")
+	}
+}
+
 // A hotspot invite makes a machine change its Wi-Fi network, so it must be
 // refused without the shared passphrase and acted on with it.
 func TestHotspotInviteNeedsPassphrase(t *testing.T) {

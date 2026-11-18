@@ -281,6 +281,7 @@ func main() {
 	go announce()
 	go discover()
 	go readBeacons(beacons)
+	go watchStalls()
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -514,13 +515,14 @@ func readBeacons(c *net.UDPConn) {
 
 // progress is one transfer: a row (label, bar, cancel) that writes through to w.
 type progress struct {
-	w    io.Writer
-	dir  direction
-	name string
-	peer string       // display name of the other side
-	n    atomic.Int64 // bytes done; read by status while the transfer writes
-	of   int64
-	conn net.Conn
+	w     io.Writer
+	dir   direction
+	name  string
+	peer  string       // display name of the other side
+	n     atomic.Int64 // bytes done; read by status while the transfer writes
+	of    int64
+	conn  net.Conn
+	moved atomic.Int64 // when bytes last moved (unix nanoseconds), for the stall watchdog
 	// cancelled is set by the Cancel button, to tell a user's cancel from a
 	// connection that was dropped and should resume.
 	cancelled atomic.Bool
@@ -535,6 +537,7 @@ type progress struct {
 func newProgress(w io.Writer, c net.Conn, dir direction, name, peer string, n, of int64) *progress {
 	p := &progress{w: w, conn: c, dir: dir, name: name, peer: peer, of: of, from: n, start: time.Now()}
 	p.n.Store(n)
+	p.moved.Store(time.Now().UnixNano())
 	xferMu.Lock()
 	xfers[p] = struct{}{}
 	xferMu.Unlock()
@@ -560,6 +563,9 @@ func (p *progress) done() {
 func (p *progress) Write(b []byte) (int, error) {
 	n, err := p.w.Write(b)
 	done := p.n.Add(int64(n))
+	if n > 0 {
+		p.moved.Store(time.Now().UnixNano())
+	}
 	if gui && (time.Since(p.last) > 100*time.Millisecond || done == p.of) {
 		p.last = time.Now()
 		v := float64(done) / float64(p.of)
@@ -604,6 +610,7 @@ func send(p *peer, h header, body *os.File) error {
 	if _, err := body.Seek(off.Offset, io.SeekStart); err != nil {
 		return err
 	}
+	setWaiting(body, nil) // connected: from here it shows as a running transfer
 	pr := newProgress(c, c, sending, h.Name, p.Name, off.Offset, h.Size)
 	defer pr.done()
 	_, err = io.Copy(pr, body)
@@ -628,8 +635,8 @@ func sendFileRetry(to *peer, h header, f *os.File) error {
 	for waiting := false; ; time.Sleep(2 * time.Second) {
 		p, err := findPeer(to.ID)
 		if err == nil {
-			setWaiting(f, nil)
 			if err = send(p, h, f); err == nil || errors.Is(err, errCancelled) {
+				setWaiting(f, nil)
 				return err
 			}
 		}
@@ -646,6 +653,26 @@ func sendFileRetry(to *peer, h header, f *os.File) error {
 			waiting = true
 			appendLog(fmt.Sprintf("%s interrupted, resuming when the peer is reachable: %v", h.Name, err))
 		}
+	}
+}
+
+// A transfer that moves no bytes for this long is on a dead connection: its
+// peer changed network or vanished, which TCP alone takes minutes to notice.
+var stallTimeout = 10 * time.Second // var: tests shorten it
+
+// watchStalls drops the connection of every stalled transfer, so the sender
+// resumes it over whatever network reaches the peer now.
+func watchStalls() {
+	for ; ; time.Sleep(2 * time.Second) {
+		xferMu.Lock()
+		for p := range xfers {
+			if p.conn != nil && time.Since(time.Unix(0, p.moved.Load())) > stallTimeout {
+				appendLog(p.name + " stalled, reconnecting")
+				p.moved.Store(time.Now().UnixNano()) // once per stall
+				p.conn.Close()
+			}
+		}
+		xferMu.Unlock()
 	}
 }
 

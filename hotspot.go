@@ -229,6 +229,7 @@ func joinHotspot(inv hotspotInvite) error {
 	for deadline := time.Now().Add(hotspotJoinTimeout); ; time.Sleep(500 * time.Millisecond) {
 		if p, err := findPeer(inv.Host); err == nil && p.Addr != routerAddr {
 			setMode(wifiClient, inv.Host)
+			interruptTransfers() // any that reconnected over the router while Wi-Fi was switching
 			return nil
 		}
 		if time.Now().After(deadline) {
