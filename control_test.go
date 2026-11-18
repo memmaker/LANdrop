@@ -62,6 +62,37 @@ func TestControlFiles(t *testing.T) {
 	}
 }
 
+// Status of a peer must list its running transfers and exec jobs, and drop
+// them once they finish.
+func TestControlStatus(t *testing.T) {
+	self.Name = "tester"
+	remoteOn, remotePw = true, "secret"
+	p := ctrlListener(t)
+
+	pr := newProgress(nil, nil, receiving, "big.iso", "sender", 10, 100)
+	id := registerJob(func() {}, jobInfo{From: "agent", Line: "build.cmd"})
+	r, err := callControl(p, "status", struct{}{})
+	if err != nil || !r.OK {
+		t.Fatalf("status failed: %+v %v", r, err)
+	}
+	want := transferInfo{Name: "big.iso", Dir: receiving, Peer: "sender", Done: 10, Size: 100}
+	if got := r.Stat.Transfers; len(got) != 1 || got[0].Name != want.Name || got[0].Dir != want.Dir || got[0].Peer != want.Peer || got[0].Done != want.Done || got[0].Size != want.Size {
+		t.Fatalf("transfers = %+v, want %+v", got, want)
+	}
+	if got := r.Stat.ExecJobs; len(got) != 1 || got[0].Line != "build.cmd" || got[0].From != "agent" {
+		t.Fatalf("exec jobs = %+v", got)
+	}
+	if !r.Stat.RemoteControl {
+		t.Fatal("remote control reported off")
+	}
+
+	pr.done()
+	unregisterJob(id)
+	if r, _ = callControl(p, "status", struct{}{}); len(r.Stat.Transfers) != 0 || len(r.Stat.ExecJobs) != 0 {
+		t.Fatalf("finished work still listed: %+v", r.Stat)
+	}
+}
+
 // Round-trips an exec request through the real handle() -> handleControl() path
 // and checks the passphrase gate and the output.
 func TestControlExec(t *testing.T) {

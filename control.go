@@ -50,31 +50,37 @@ type getArgs struct {
 
 // ctrlResp is the reply to any control request.
 type ctrlResp struct {
-	OK   bool   `json:"ok"`
-	Err  string `json:"err,omitempty"`
-	Out  string `json:"out,omitempty"`
-	Code int    `json:"code"`
-	N    int64  `json:"n,omitempty"`   // byte count, for put/get
-	Img  []byte `json:"img,omitempty"` // PNG, for screenshot (JSON-encoded as base64)
+	OK   bool    `json:"ok"`
+	Err  string  `json:"err,omitempty"`
+	Out  string  `json:"out,omitempty"`
+	Code int     `json:"code"`
+	N    int64   `json:"n,omitempty"`    // byte count, for put/get
+	Img  []byte  `json:"img,omitempty"`  // PNG, for screenshot (JSON-encoded as base64)
+	Stat *status `json:"stat,omitempty"` // for status
 }
 
-// Kill switch: every in-flight exec registers its cancel here so the user can
-// stop all running remote commands at once from the GUI.
+// job is one in-flight exec. Every exec registers here so the kill switch can
+// stop all running remote commands at once and status can report them.
+type job struct {
+	cancel context.CancelFunc
+	info   jobInfo
+}
+
 var (
 	runMu   sync.Mutex
-	running = map[int]context.CancelFunc{}
+	running = map[int]job{}
 	runSeq  int
 )
 
-func registerCancel(c context.CancelFunc) int {
+func registerJob(c context.CancelFunc, info jobInfo) int {
 	runMu.Lock()
 	defer runMu.Unlock()
 	runSeq++
-	running[runSeq] = c
+	running[runSeq] = job{cancel: c, info: info}
 	return runSeq
 }
 
-func unregisterCancel(id int) {
+func unregisterJob(id int) {
 	runMu.Lock()
 	defer runMu.Unlock()
 	delete(running, id)
@@ -85,8 +91,8 @@ func killAll() int {
 	runMu.Lock()
 	defer runMu.Unlock()
 	n := len(running)
-	for id, c := range running {
-		c()
+	for id, j := range running {
+		j.cancel()
 		delete(running, id)
 	}
 	return n
@@ -113,7 +119,7 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 	case "exec":
 		var a execArgs
 		json.Unmarshal(h.Data, &a)
-		reply(runExec(a))
+		reply(runExec(a, h.From))
 	case "launch":
 		var a launchArgs
 		json.Unmarshal(h.Data, &a)
@@ -135,6 +141,9 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 			return
 		}
 		reply(ctrlResp{OK: true})
+	case "status":
+		s := snapshot()
+		reply(ctrlResp{OK: true, Stat: &s})
 	case "put":
 		var a putArgs
 		json.Unmarshal(h.Data, &a)
@@ -199,7 +208,7 @@ func sendFile(c net.Conn, reply func(ctrlResp), a getArgs) {
 	io.Copy(c, f)
 }
 
-func runExec(a execArgs) ctrlResp {
+func runExec(a execArgs, from string) ctrlResp {
 	if a.Line == "" {
 		return ctrlResp{Err: "empty command"}
 	}
@@ -209,8 +218,8 @@ func runExec(a execArgs) ctrlResp {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
-	id := registerCancel(cancel) // so the kill switch can stop it
-	defer unregisterCancel(id)
+	id := registerJob(cancel, jobInfo{From: from, Line: a.Line, Started: time.Now()})
+	defer unregisterJob(id)
 	cmd := shellCommand(ctx, a.Line)
 	cmd.Dir = a.Dir
 	out, err := cmd.CombinedOutput()

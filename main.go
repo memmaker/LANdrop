@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -353,7 +354,11 @@ func discover() {
 // progress is one transfer: a row (label, bar, cancel) that writes through to w.
 type progress struct {
 	w     io.Writer
-	n, of int64
+	dir   direction
+	name  string
+	peer  string       // display name of the other side
+	n     atomic.Int64 // bytes done; read by status while the transfer writes
+	of    int64
 	last  time.Time
 	bar   *widget.ProgressBar
 	stat  *widget.Label
@@ -362,19 +367,26 @@ type progress struct {
 	from  int64 // bytes already present when this transfer started
 }
 
-func newProgress(w io.Writer, c net.Conn, label string, n, of int64) *progress {
-	p := &progress{w: w, n: n, of: of, from: n, start: time.Now()}
+func newProgress(w io.Writer, c net.Conn, dir direction, name, peer string, n, of int64) *progress {
+	p := &progress{w: w, dir: dir, name: name, peer: peer, of: of, from: n, start: time.Now()}
+	p.n.Store(n)
+	xferMu.Lock()
+	xfers[p] = struct{}{}
+	xferMu.Unlock()
 	if !gui {
 		return p
 	}
 	p.bar = widget.NewProgressBar()
 	p.stat = widget.NewLabel("")
-	p.row = container.NewBorder(nil, nil, widget.NewLabel(label), container.NewHBox(p.stat, widget.NewButton("Cancel", func() { c.Close() })), p.bar)
+	p.row = container.NewBorder(nil, nil, widget.NewLabel(arrows[dir]+name), container.NewHBox(p.stat, widget.NewButton("Cancel", func() { c.Close() })), p.bar)
 	fyne.Do(func() { transfers.Add(p.row) })
 	return p
 }
 
 func (p *progress) done() {
+	xferMu.Lock()
+	delete(xfers, p)
+	xferMu.Unlock()
 	if gui {
 		fyne.Do(func() { transfers.Remove(p.row) })
 	}
@@ -382,14 +394,14 @@ func (p *progress) done() {
 
 func (p *progress) Write(b []byte) (int, error) {
 	n, err := p.w.Write(b)
-	p.n += int64(n)
-	if gui && (time.Since(p.last) > 100*time.Millisecond || p.n == p.of) {
+	done := p.n.Add(int64(n))
+	if gui && (time.Since(p.last) > 100*time.Millisecond || done == p.of) {
 		p.last = time.Now()
-		v := float64(p.n) / float64(p.of)
-		speed := float64(p.n-p.from) / time.Since(p.start).Seconds()
+		v := float64(done) / float64(p.of)
+		speed := float64(done-p.from) / time.Since(p.start).Seconds()
 		stat := humanBytes(speed) + "/s"
 		if speed > 0 {
-			stat += "  ETA " + (time.Duration(float64(p.of-p.n)/speed) * time.Second).Round(time.Second).String()
+			stat += "  ETA " + (time.Duration(float64(p.of-done)/speed) * time.Second).Round(time.Second).String()
 		}
 		fyne.Do(func() { p.bar.SetValue(v); p.stat.SetText(stat) })
 	}
@@ -427,7 +439,7 @@ func send(p *peer, h header, body *os.File) error {
 	if _, err := body.Seek(off.Offset, io.SeekStart); err != nil {
 		return err
 	}
-	pr := newProgress(c, c, "→ "+h.Name, off.Offset, h.Size)
+	pr := newProgress(c, c, sending, h.Name, p.Name, off.Offset, h.Size)
 	defer pr.done()
 	_, err = io.Copy(pr, body)
 	return err
@@ -494,7 +506,7 @@ func handle(c net.Conn) {
 		}
 		appendLog(fmt.Sprintf("receiving %s (%s) from %s at %d%%", name, humanBytes(float64(h.Size)), h.From, offset*100/max(h.Size, 1)))
 		t := time.Now()
-		pr := newProgress(f, c, "← "+name, offset, h.Size)
+		pr := newProgress(f, c, receiving, name, h.From, offset, h.Size)
 		n, err := io.CopyN(pr, r, h.Size-offset)
 		pr.done()
 		f.Close()

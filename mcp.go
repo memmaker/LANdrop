@@ -55,6 +55,10 @@ type getIn struct {
 	Local  string `json:"local" jsonschema:"destination file path on this (gateway) machine"`
 }
 
+type statusIn struct {
+	Peer string `json:"peer,omitempty" jsonschema:"peer id or display name, from list_peers; empty = this (gateway) machine"`
+}
+
 type listOut struct {
 	Peers []peerInfo `json:"peers"`
 }
@@ -71,6 +75,26 @@ func startMCP() {
 				out.Peers = append(out.Peers, peerInfo{ID: p.ID, Name: p.Name, Addr: p.Addr})
 			}
 			return nil, out, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "status",
+		Description: "Report what a machine is doing right now: running file transfers with progress, running exec jobs, and whether remote control is on. Without a peer it reports this machine."},
+		func(_ context.Context, _ *mcp.CallToolRequest, in statusIn) (*mcp.CallToolResult, status, error) {
+			if in.Peer == "" {
+				return nil, snapshot(), nil
+			}
+			p, err := findPeer(in.Peer)
+			if err != nil {
+				return nil, status{}, err
+			}
+			r, err := callControl(p, "status", struct{}{})
+			if err != nil {
+				return nil, status{}, err
+			}
+			if !r.OK {
+				return nil, status{}, fmt.Errorf("%s", r.Err)
+			}
+			return nil, *r.Stat, nil
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "exec",
