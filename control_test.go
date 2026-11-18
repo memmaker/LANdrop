@@ -89,6 +89,15 @@ func TestControlExec(t *testing.T) {
 		t.Fatalf("exec failed: %+v", r)
 	}
 
+	// Quotes must reach the shell as typed, not backslash-escaped (cmd on Windows).
+	r, err = callControl(p, "exec", execArgs{Line: `echo "a|b"`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.OK || !strings.Contains(r.Out, "a|b") || strings.Contains(r.Out, `\`) {
+		t.Fatalf("quoted exec mangled: %+v", r)
+	}
+
 	// Wrong passphrase must be rejected (receiver keeps "secret").
 	c, _ := net.Dial("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)))
 	json.NewEncoder(c).Encode(header{Type: "control", From: "tester", Op: "exec", Pass: "wrong"})

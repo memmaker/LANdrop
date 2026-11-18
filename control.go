@@ -211,12 +211,7 @@ func runExec(a execArgs) ctrlResp {
 	defer cancel()
 	id := registerCancel(cancel) // so the kill switch can stop it
 	defer unregisterCancel(id)
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "cmd", "/c", a.Line)
-	} else {
-		cmd = exec.CommandContext(ctx, "sh", "-c", a.Line)
-	}
+	cmd := shellCommand(ctx, a.Line)
 	cmd.Dir = a.Dir
 	out, err := cmd.CombinedOutput()
 	r := ctrlResp{OK: err == nil, Out: string(out)}
