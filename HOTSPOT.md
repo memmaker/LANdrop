@@ -27,11 +27,20 @@ a peer's hotspot. `wifi_mode` in MCP `status`: `router`, `hotspot-host`,
       hotspot->router switches, SHA-256 identical both times
 - [x] Speed, Mac -> ZEPHYR: router mode 16-17 MB/s, hotspot mode 37-83 MB/s
 - [ ] Windows as client (`netsh wlan`): needed for more than one Windows machine
-- [ ] macOS as host. Probe result: the private CoreWLAN call
-      `startHostAPModeWithSSID:securityType:channel:password:error:` works without
-      root (securityType 2), but the Mac leaves the router (no internet) and the
-      AP interface `ap1` hands out no addresses, so it needs IPv6 link-local
-      discovery/transfers or a DHCP server
+- [ ] macOS as host. Findings on macOS 26.5.2 (Apple Silicon), 2026-11-18:
+      - `-[CWInterface startHostAPModeWithSSID:securityType:channel:password:error:]`
+        (private CoreWLAN) starts an access point without root; `securityType` 2
+        works, 0 and 4 return EINVAL. `stopHostAPMode` ends it.
+      - The access point runs on the virtual interface `ap1`, which gets an IPv6
+        link-local address but no IPv4 and no DHCP server: clients need IPv6
+        link-local discovery/transfers, or a DHCP server (root).
+      - Access point and router client are mutually exclusive: `en0` goes
+        inactive (CoreWiFi opMode 8). With the access point up, a private
+        auto-join request is accepted but does nothing and an explicit associate
+        to the router's known profile returns EINVAL. So the Mac has no internet
+        while hosting unless it is wired.
+      - Wi-Fi Aware is marked unavailable on macOS in the SDK; AWDL (AirDrop) is
+        Apple-only. Neither reaches Windows.
 - [ ] Peers that appear after the hotspot started are not invited
 
 Tests switch the Mac's network, which cuts an agent's own connection: run them
