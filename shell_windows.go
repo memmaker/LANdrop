@@ -11,6 +11,7 @@ import (
 // With /s, cmd strips exactly the outer quote pair and runs the rest as typed.
 func shellCommand(ctx context.Context, line string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "cmd")
-	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd /s /c "` + line + `"`}
+	// HideWindow: no console window pops up on the controlled machine's desktop.
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd /s /c "` + line + `"`, HideWindow: true}
 	return cmd
 }
