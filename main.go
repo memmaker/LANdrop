@@ -290,7 +290,7 @@ func sendPath(p *peer, path, name, xfer string) {
 	st, _ := f.Stat()
 	appendLog(fmt.Sprintf("sending %s (%s) -> %s", name, humanBytes(float64(st.Size())), p.Name))
 	t := time.Now()
-	if err := sendFileRetry(p.ID, header{Type: "file", From: myName(), Name: name, Size: st.Size(), Xfer: xfer}, f); err != nil {
+	if err := sendFileRetry(p, header{Type: "file", From: myName(), Name: name, Size: st.Size(), Xfer: xfer}, f); err != nil {
 		appendLog("error: " + err.Error())
 		return
 	}
@@ -318,14 +318,39 @@ func target(w fyne.Window) *peer {
 	return nil
 }
 
+// logKeep is how many log lines are kept for the MCP log tool.
+const logKeep = 1000
+
+var (
+	logMu    sync.Mutex
+	logLines []string
+)
+
 func appendLog(s string) {
+	line := time.Now().Format("15:04:05 ") + s
+	logMu.Lock()
+	logLines = append(logLines, line)
+	if len(logLines) > logKeep {
+		logLines = logLines[len(logLines)-logKeep:]
+	}
+	logMu.Unlock()
 	if !gui {
 		return // no GUI (tests)
 	}
 	fyne.Do(func() {
-		log.SetText(log.Text + time.Now().Format("15:04:05 ") + s + "\n")
+		log.SetText(log.Text + line + "\n")
 		logScroll.ScrollToBottom()
 	})
+}
+
+// lastLog returns the newest n log lines, oldest first; n <= 0 means all kept.
+func lastLog(n int) []string {
+	logMu.Lock()
+	defer logMu.Unlock()
+	if n <= 0 || n > len(logLines) {
+		n = len(logLines)
+	}
+	return append([]string{}, logLines[len(logLines)-n:]...)
 }
 
 // lanIface is one network a machine is on: an interface and its IPv4 address.
@@ -372,6 +397,8 @@ func (l errLog) note(key string, err error) {
 		l[key] = msg
 		if err != nil {
 			appendLog(key + ": " + msg)
+		} else {
+			appendLog(key + ": ok now")
 		}
 	}
 }
@@ -571,12 +598,13 @@ const resumeWindow = 2 * time.Minute
 // sendFileRetry resumes automatically on failure; a manual re-send also resumes.
 // The peer is looked up by ID on every attempt, so the send follows it to a new
 // address.
-func sendFileRetry(peerID string, h header, f *os.File) error {
+func sendFileRetry(to *peer, h header, f *os.File) error {
 	deadline := time.Now().Add(resumeWindow)
 	var reached int64
 	for waiting := false; ; time.Sleep(2 * time.Second) {
-		p, err := findPeer(peerID)
+		p, err := findPeer(to.ID)
 		if err == nil {
+			setWaiting(f, nil)
 			if err = send(p, h, f); err == nil || errors.Is(err, errCancelled) {
 				return err
 			}
@@ -586,8 +614,10 @@ func sendFileRetry(peerID string, h header, f *os.File) error {
 			deadline = time.Now().Add(resumeWindow)
 		}
 		if time.Now().After(deadline) {
+			setWaiting(f, nil)
 			return err
 		}
+		setWaiting(f, &transferInfo{Name: h.Name, Dir: sending, State: xferWaiting, Peer: to.Name, Done: reached, Size: h.Size, Started: time.Now()})
 		if !waiting {
 			waiting = true
 			appendLog(fmt.Sprintf("%s interrupted, resuming when the peer is reachable: %v", h.Name, err))

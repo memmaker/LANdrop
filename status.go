@@ -4,6 +4,7 @@
 package main
 
 import (
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -18,13 +19,23 @@ const (
 
 var arrows = map[direction]string{sending: "→ ", receiving: "← "}
 
+// transferState tells a transfer that is moving bytes from a send that lost
+// its connection and is waiting to resume.
+type transferState string
+
+const (
+	xferRunning transferState = "running"
+	xferWaiting transferState = "waiting"
+)
+
 type transferInfo struct {
-	Name    string    `json:"name"`
-	Dir     direction `json:"dir"`
-	Peer    string    `json:"peer"` // display name of the other side
-	Done    int64     `json:"done"` // bytes
-	Size    int64     `json:"size"` // bytes
-	Started time.Time `json:"started"`
+	Name    string        `json:"name"`
+	Dir     direction     `json:"dir"`
+	State   transferState `json:"state"`
+	Peer    string        `json:"peer"` // display name of the other side
+	Done    int64         `json:"done"` // bytes
+	Size    int64         `json:"size"` // bytes
+	Started time.Time     `json:"started"`
 }
 
 type jobInfo struct {
@@ -41,17 +52,36 @@ type status struct {
 	ExecJobs      []jobInfo      `json:"exec_jobs"`
 }
 
-// Running chat-style file transfers, in either direction.
+// Chat-style file transfers: the running ones in either direction, and sends
+// waiting to resume, keyed by their source file.
 var (
-	xferMu sync.Mutex
-	xfers  = map[*progress]struct{}{}
+	xferMu  sync.Mutex
+	xfers   = map[*progress]struct{}{}
+	waiting = map[*os.File]transferInfo{}
 )
+
+// setWaiting marks the send of f as waiting to resume; nil clears it.
+func setWaiting(f *os.File, info *transferInfo) {
+	xferMu.Lock()
+	defer xferMu.Unlock()
+	if info == nil {
+		delete(waiting, f)
+		return
+	}
+	if old, ok := waiting[f]; ok {
+		info.Started = old.Started // waiting since the first failure
+	}
+	waiting[f] = *info
+}
 
 func snapshot() status {
 	s := status{Name: myName(), RemoteControl: remoteAllowed(), WifiMode: currentMode(), Transfers: []transferInfo{}, ExecJobs: []jobInfo{}}
 	xferMu.Lock()
 	for p := range xfers {
-		s.Transfers = append(s.Transfers, transferInfo{Name: p.name, Dir: p.dir, Peer: p.peer, Done: p.n.Load(), Size: p.of, Started: p.start})
+		s.Transfers = append(s.Transfers, transferInfo{Name: p.name, Dir: p.dir, State: xferRunning, Peer: p.peer, Done: p.n.Load(), Size: p.of, Started: p.start})
+	}
+	for _, w := range waiting {
+		s.Transfers = append(s.Transfers, w)
 	}
 	xferMu.Unlock()
 	runMu.Lock()

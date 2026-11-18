@@ -55,7 +55,7 @@ func TestResumeReplacesStalledReceiver(t *testing.T) {
 	os.WriteFile(src, data, 0o644)
 	f, _ := os.Open(src)
 	defer f.Close()
-	if err := sendFileRetry(p.ID, h, f); err != nil {
+	if err := sendFileRetry(p, h, f); err != nil {
 		t.Fatal(err)
 	}
 	var got []byte

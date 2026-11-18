@@ -39,6 +39,10 @@ type screenshotArgs struct {
 	Display int `json:"display,omitempty"` // 0 = primary
 }
 
+type logArgs struct {
+	Lines int `json:"lines,omitempty"` // newest n lines; 0 => all kept
+}
+
 type putArgs struct {
 	Path string `json:"path"` // destination path on the peer
 	Size int64  `json:"size"`
@@ -50,13 +54,14 @@ type getArgs struct {
 
 // ctrlResp is the reply to any control request.
 type ctrlResp struct {
-	OK   bool    `json:"ok"`
-	Err  string  `json:"err,omitempty"`
-	Out  string  `json:"out,omitempty"`
-	Code int     `json:"code"`
-	N    int64   `json:"n,omitempty"`    // byte count, for put/get
-	Img  []byte  `json:"img,omitempty"`  // PNG, for screenshot (JSON-encoded as base64)
-	Stat *status `json:"stat,omitempty"` // for status
+	OK   bool     `json:"ok"`
+	Err  string   `json:"err,omitempty"`
+	Out  string   `json:"out,omitempty"`
+	Code int      `json:"code"`
+	N    int64    `json:"n,omitempty"`    // byte count, for put/get
+	Img  []byte   `json:"img,omitempty"`  // PNG, for screenshot (JSON-encoded as base64)
+	Stat *status  `json:"stat,omitempty"` // for status
+	Log  []string `json:"log,omitempty"`  // for log
 }
 
 // job is one in-flight exec. Every exec registers here so the kill switch can
@@ -144,6 +149,10 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 	case "status":
 		s := snapshot()
 		reply(ctrlResp{OK: true, Stat: &s})
+	case "log":
+		var a logArgs
+		json.Unmarshal(h.Data, &a)
+		reply(ctrlResp{OK: true, Log: lastLog(a.Lines)})
 	case "put":
 		var a putArgs
 		json.Unmarshal(h.Data, &a)

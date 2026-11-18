@@ -62,6 +62,15 @@ type statusIn struct {
 	Peer string `json:"peer,omitempty" jsonschema:"peer id or display name, from list_peers; empty = this (gateway) machine"`
 }
 
+type logIn struct {
+	Peer  string `json:"peer,omitempty" jsonschema:"peer id or display name, from list_peers; empty = this (gateway) machine"`
+	Lines int    `json:"lines,omitempty" jsonschema:"newest n lines (default 50, 0 = default)"`
+}
+
+type logOut struct {
+	Lines []string `json:"lines"`
+}
+
 type hotspotIn struct {
 	On bool `json:"on" jsonschema:"true = move the LAN to hotspot mode, false = back to router mode"`
 }
@@ -107,6 +116,32 @@ func startMCP() {
 				return nil, status{}, fmt.Errorf("%s", r.Err)
 			}
 			return nil, *r.Stat, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "log",
+		Description: "Read the newest lines of a machine's LANdrop log (the text in its window), oldest first. Without a peer it reads this machine's log."},
+		func(_ context.Context, _ *mcp.CallToolRequest, in logIn) (*mcp.CallToolResult, logOut, error) {
+			if in.Lines <= 0 {
+				in.Lines = 50
+			}
+			if in.Peer == "" {
+				return nil, logOut{Lines: lastLog(in.Lines)}, nil
+			}
+			p, err := findPeer(in.Peer)
+			if err != nil {
+				return nil, logOut{}, err
+			}
+			r, err := callControl(p, "log", logArgs{Lines: in.Lines})
+			if err != nil {
+				return nil, logOut{}, err
+			}
+			if !r.OK {
+				return nil, logOut{}, fmt.Errorf("%s", r.Err)
+			}
+			if r.Log == nil {
+				r.Log = []string{}
+			}
+			return nil, logOut{Lines: r.Log}, nil
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "hotspot",
