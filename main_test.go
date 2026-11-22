@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fyne.io/fyne/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -72,16 +73,15 @@ func TestDirectBeacon(t *testing.T) {
 }
 
 // Text that changes while the app runs must not change the size of its slot.
-func TestFixedLabelKeepsItsSize(t *testing.T) {
+func TestFixedWidthKeepsItsSize(t *testing.T) {
 	test.NewApp()
 	l := widget.NewLabel("")
-	slot := fixedLabel(l, sampleTransferStat)
+	l.Truncation = fyne.TextTruncateEllipsis
+	slot := fixedWidth(l, sampleTransferName)
 	empty := slot.MinSize()
-	l.SetText("1.2 KB/s")
-	short := slot.MinSize()
-	l.SetText(strings.Repeat("a much longer status than the slot was made for ", 3))
-	if long := slot.MinSize(); empty != short || short != long {
-		t.Fatalf("slot size follows its text: %v, %v, %v", empty, short, long)
+	l.SetText(strings.Repeat("a much longer name than the slot was made for ", 3))
+	if long := slot.MinSize(); empty != long {
+		t.Fatalf("slot size follows its text: %v, %v", empty, long)
 	}
 }
 

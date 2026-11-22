@@ -126,11 +126,28 @@ var ctrlStatus = widget.NewLabel("")
 // window takes its size from text that changes while it runs: such text gets a
 // fixed slot and is cut off with an ellipsis when it does not fit.
 const (
-	sampleTransferName = "From A-Peer-Name  a-fairly-long-file-name.ext"
-	sampleTransferStat = "999.9 MB of 999.9 MB  999.9 MB/s  ETA 99h59m59s"
+	sampleTransferName = "From A-Peer-Name  a-file-name.ext"
+	// samplePeerName sizes the peer list's minimum width, so the rest of the
+	// window can never squeeze it unreadable.
+	samplePeerName = "A-Peer-Name-Here"
+	// sampleTransferStat sizes the progress bar, which shows this text inside.
+	sampleTransferStat = "999.9 MB of 999.9 MB  99.9 MB/s  ETA 9h59m"
 )
 
 // fixedLabel puts l in a slot as wide as sample, whatever text l shows later.
+// sampleMin lays its objects over each other with a fixed minimum size, so
+// changing text inside them never resizes the window.
+type sampleMin struct{ size fyne.Size }
+
+func (m sampleMin) MinSize([]fyne.CanvasObject) fyne.Size { return m.size }
+
+func (m sampleMin) Layout(objs []fyne.CanvasObject, size fyne.Size) {
+	for _, o := range objs {
+		o.Move(fyne.NewPos(0, 0))
+		o.Resize(size)
+	}
+}
+
 func fixedLabel(l *widget.Label, sample string) fyne.CanvasObject {
 	l.Truncation = fyne.TextTruncateEllipsis
 	return container.NewGridWrap(widget.NewLabel(sample).MinSize(), l)
@@ -332,7 +349,7 @@ func main() {
 	go removeOldBinary()
 
 	ctrlBar := container.NewVBox(container.NewBorder(nil, nil, remote, nil, pw), banner)
-	split := container.NewHSplit(peerList,
+	split := container.NewHSplit(container.New(sampleMin{widget.NewLabel(samplePeerName).MinSize()}, peerList),
 		container.NewBorder(ctrlBar, container.NewBorder(nil, nil, nil, container.NewHBox(sub, hotspotSlot, screenBtn, sendFile), msg), nil, nil, container.NewBorder(nil, transfers, nil, nil, logScroll)))
 	split.Offset = 0.3
 	w.SetContent(withTooltips(split))
@@ -484,30 +501,21 @@ func appendFileLog(prefix, path, suffix string) {
 type fileLink struct {
 	widget.Hyperlink
 	path string
-	tip  *widget.PopUp
 }
-
-// tipOffset places the path tooltip below-right of the pointer, off the link.
-var tipOffset = fyne.NewPos(12, 18)
 
 func (l *fileLink) MouseIn(e *desktop.MouseEvent) {
 	l.Hyperlink.MouseIn(e)
-	if c := fyne.CurrentApp().Driver().CanvasForObject(l); c != nil && l.tip == nil {
-		l.tip = widget.NewPopUp(widget.NewLabel(l.path), c)
-		l.tip.ShowAtPosition(e.AbsolutePosition.Add(tipOffset))
-	}
+	showTip(l.path, e.AbsolutePosition)
+}
+
+func (l *fileLink) MouseMoved(e *desktop.MouseEvent) {
+	l.Hyperlink.MouseMoved(e)
+	moveTip(e.AbsolutePosition)
 }
 
 func (l *fileLink) MouseOut() {
 	l.Hyperlink.MouseOut()
-	l.hideTip()
-}
-
-func (l *fileLink) hideTip() {
-	if l.tip != nil {
-		l.tip.Hide()
-		l.tip = nil
-	}
+	hideTip()
 }
 
 // showPath reveals path in Finder/Explorer. If it is gone (moved, deleted),
@@ -545,7 +553,7 @@ func newFileLink(path, text string) *fileLink {
 }
 
 func (l *fileLink) Tapped(e *fyne.PointEvent) {
-	l.hideTip()
+	hideTip()
 	run := func(what string, f func() error) {
 		if err := f(); err != nil {
 			appendLog(what + " " + l.path + ": " + err.Error())
@@ -845,7 +853,6 @@ type progress struct {
 	cancelled atomic.Bool
 	last      time.Time
 	bar       *widget.ProgressBar
-	stat      *widget.Label
 	row       fyne.CanvasObject
 	start     time.Time
 	from      int64 // bytes already present when this transfer started
@@ -864,13 +871,13 @@ func newProgress(w io.Writer, c net.Conn, dir direction, name, path, peer string
 		return p
 	}
 	p.bar = widget.NewProgressBar()
-	p.stat = widget.NewLabel(p.status(n))
+	p.bar.TextFormatter = func() string { return p.status(p.n.Load()) } // done of size, speed, ETA inside the bar
 	link := newFileLink(path, name)
 	link.Truncation = fyne.TextTruncateEllipsis
 	p.row = container.NewBorder(nil, nil,
 		fixedWidth(container.NewBorder(nil, nil, widget.NewLabel(fromTo[dir]+" "+peer), nil, link), sampleTransferName),
-		container.NewHBox(fixedLabel(p.stat, sampleTransferStat), widget.NewButton("Cancel", p.cancel)),
-		p.bar)
+		widget.NewButton("Cancel", p.cancel),
+		container.New(sampleMin{widget.NewLabel(sampleTransferStat).MinSize()}, p.bar))
 	fyne.Do(func() { transfers.Add(p.row) })
 	return p
 }
@@ -938,8 +945,7 @@ func (p *progress) add(n int64) {
 	if gui && (time.Since(p.last) > 100*time.Millisecond || done == p.of) {
 		p.last = time.Now()
 		v := float64(done) / float64(max(p.of, 1))
-		stat := p.status(done)
-		fyne.Do(func() { p.bar.SetValue(v); p.stat.SetText(stat) })
+		fyne.Do(func() { p.bar.SetValue(v) })
 	}
 }
 
