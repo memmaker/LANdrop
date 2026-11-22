@@ -73,8 +73,12 @@ back on error, and always `Start-Process` the exe again so the peer comes back.
 
 ## Gotchas
 
-- `exec` on Windows goes through `cmd /s /c "<line>"`; pass JSON from a
-  heredoc so shell quoting does not eat PowerShell's single quotes.
+- `exec`: `line` reaches the peer's shell verbatim. Pick the shell with
+  `shell` (Windows: cmd default, powershell, pwsh; macOS: sh default, zsh,
+  bash, pwsh). PowerShell runs `line` as a temp .ps1 (multi-line, quotes and
+  pipes safe, plain-text errors). In cmd, `|` `&` `^` are cmd's own. `argv`
+  (JSON array) runs a program with no shell at all. Locally, pass the JSON
+  from a heredoc so your own shell does not eat quotes.
 - Screen sharing sends nothing while the remote screen is still; a probe
   must treat a read timeout as "no change", not as failure.
 - Find a Windows peer's LANdrop port:
