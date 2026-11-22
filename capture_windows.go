@@ -9,7 +9,7 @@ package main
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_6.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,6 +25,9 @@ typedef struct {
 	RECT rects[LD_MAX_RECTS];
 	int n, full;
 	HRESULT hr;
+	int hdr;        // frames are R16G16B16A16_FLOAT scRGB (an HDR display)
+	float white;    // scRGB value of SDR white, from the "SDR content brightness" setting
+	HRESULT hdrHr;  // why HDR duplication failed on an HDR display, else 0
 } ldDup;
 
 #define LD_RELEASE(x) do { if (x) { IUnknown_Release((IUnknown *)(x)); (x) = NULL; } } while (0)
@@ -34,6 +37,54 @@ static void ldDupClose(ldDup *d) {
 	LD_RELEASE(d->dup);
 	LD_RELEASE(d->ctx);
 	LD_RELEASE(d->dev);
+}
+
+// ldSDRWhite returns the scRGB value Windows shows SDR white at on the display
+// with GDI name gdi (1.0 = 80 nits). 1.0 if unknown.
+static float ldSDRWhite(const WCHAR *gdi) {
+	UINT32 np = 0, nm = 0;
+	float w = 1.0f;
+	if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return w;
+	DISPLAYCONFIG_PATH_INFO *p = calloc(np, sizeof *p);
+	DISPLAYCONFIG_MODE_INFO *m = calloc(nm, sizeof *m);
+	if (p && m && QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, p, &nm, m, NULL) == ERROR_SUCCESS) {
+		for (UINT32 i = 0; i < np; i++) {
+			DISPLAYCONFIG_SOURCE_DEVICE_NAME src = {0};
+			src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+			src.header.size = sizeof src;
+			src.header.adapterId = p[i].sourceInfo.adapterId;
+			src.header.id = p[i].sourceInfo.id;
+			if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || wcscmp(src.viewGdiDeviceName, gdi) != 0) continue;
+			DISPLAYCONFIG_SDR_WHITE_LEVEL wl = {0};
+			wl.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+			wl.header.size = sizeof wl;
+			wl.header.adapterId = p[i].targetInfo.adapterId;
+			wl.header.id = p[i].targetInfo.id;
+			if (DisplayConfigGetDeviceInfo(&wl.header) == ERROR_SUCCESS && wl.SDRWhiteLevel > 0) w = wl.SDRWhiteLevel / 1000.0f;
+			break;
+		}
+	}
+	free(p);
+	free(m);
+	return w;
+}
+
+// ldDupHDR duplicates out as float scRGB if it shows HDR (Windows 10 1803+).
+// The 8-bit duplication of an HDR desktop is washed out and overexposed.
+static void ldDupHDR(ldDup *d, IDXGIOutput *out, const WCHAR *gdi) {
+	IDXGIOutput6 *o6 = NULL;
+	if (FAILED(IDXGIOutput_QueryInterface(out, &IID_IDXGIOutput6, (void **)&o6))) return;
+	DXGI_OUTPUT_DESC1 d1;
+	if (SUCCEEDED(IDXGIOutput6_GetDesc1(o6, &d1)) && d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+		DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+		d->hdrHr = IDXGIOutput5_DuplicateOutput1((IDXGIOutput5 *)o6, (IUnknown *)d->dev, 0, 1, &fmt, &d->dup);
+		if (SUCCEEDED(d->hdrHr)) {
+			d->hdr = 1;
+			d->white = ldSDRWhite(gdi);
+			d->hdrHr = 0;
+		}
+	}
+	LD_RELEASE(o6);
 }
 
 // ldDupOpen duplicates the output at desktop origin (0,0), the primary display.
@@ -51,10 +102,15 @@ static HRESULT ldDupOpen(ldDup *d) {
 			if (od.AttachedToDesktop && od.DesktopCoordinates.left == 0 && od.DesktopCoordinates.top == 0) {
 				hr = D3D11CreateDevice((IDXGIAdapter *)ad, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0,
 					D3D11_SDK_VERSION, &d->dev, NULL, &d->ctx);
-				IDXGIOutput1 *o1 = NULL;
-				if (SUCCEEDED(hr)) hr = IDXGIOutput_QueryInterface(out, &IID_IDXGIOutput1, (void **)&o1); // fails on Windows 7
-				if (SUCCEEDED(hr)) hr = IDXGIOutput1_DuplicateOutput(o1, (IUnknown *)d->dev, &d->dup);
-				LD_RELEASE(o1);
+				d->hdr = 0;
+				d->hdrHr = 0;
+				if (SUCCEEDED(hr)) ldDupHDR(d, out, od.DeviceName);
+				if (SUCCEEDED(hr) && d->dup == NULL) {
+					IDXGIOutput1 *o1 = NULL;
+					hr = IDXGIOutput_QueryInterface(out, &IID_IDXGIOutput1, (void **)&o1); // fails on Windows 7
+					if (SUCCEEDED(hr)) hr = IDXGIOutput1_DuplicateOutput(o1, (IUnknown *)d->dev, &d->dup);
+					LD_RELEASE(o1);
+				}
 				if (SUCCEEDED(hr)) {
 					DXGI_OUTDUPL_DESC dd;
 					IDXGIOutputDuplication_GetDesc(d->dup, &dd);
@@ -214,6 +270,7 @@ type capturer struct {
 	d        *C.ldDup // nil: GDI fallback
 	frame    *image.RGBA
 	lastGrab time.Time // GDI pacing
+	hdr      *hdrToSDR // for an HDR display's float frames
 }
 
 func newCapturer() (*capturer, error) {
@@ -223,7 +280,7 @@ func newCapturer() (*capturer, error) {
 		cp.dropDup()
 		return cp, nil
 	}
-	appendLog(fmt.Sprintf("screen sharing: Desktop Duplication %dx%d", cp.d.w, cp.d.h))
+	appendLog(fmt.Sprintf("screen sharing: Desktop Duplication %dx%d%s", cp.d.w, cp.d.h, cp.hdrInfo()))
 	return cp, nil
 }
 
@@ -272,14 +329,14 @@ func (cp *capturer) next(wait time.Duration) (*image.RGBA, []image.Rectangle, bo
 		full = true
 	}
 	if full {
-		copyBGRA(cp.frame, src, p, cp.frame.Rect)
+		cp.convert(src, p, cp.frame.Rect)
 		return cp.frame, nil, true, nil
 	}
 	dirty := make([]image.Rectangle, 0, cp.d.n)
 	for _, r := range cp.d.rects[:cp.d.n] {
 		d := image.Rect(int(r.left), int(r.top), int(r.right), int(r.bottom))
 		dirty = append(dirty, d)
-		copyBGRA(cp.frame, src, p, d)
+		cp.convert(src, p, d)
 	}
 	return cp.frame, dirty, true, nil
 }
@@ -317,4 +374,27 @@ func (cp *capturer) cursor() (cursorShape, bool) {
 	img := image.NewRGBA(image.Rect(0, 0, int(w), int(h)))
 	copy(img.Pix, buf[:len(img.Pix)])
 	return cursorShape{img, image.Pt(int(hx), int(hy))}, true
+}
+
+// hdrInfo describes the HDR handling of the open duplication, for the log.
+func (cp *capturer) hdrInfo() string {
+	switch {
+	case cp.d.hdr != 0:
+		return fmt.Sprintf(", HDR tone-mapped to SDR (SDR white %.0f nits)", float32(cp.d.white)*scRGBNits)
+	case cp.d.hdrHr != 0:
+		return fmt.Sprintf(", HDR display but float capture failed (HRESULT 0x%08X): colours will look washed out", uint32(cp.d.hdrHr))
+	}
+	return ""
+}
+
+// convert copies rectangle r of the mapped duplication frame into cp.frame.
+func (cp *capturer) convert(src []byte, pitch int, r image.Rectangle) {
+	if cp.d.hdr == 0 {
+		copyBGRA(cp.frame, src, pitch, r)
+		return
+	}
+	if cp.hdr == nil || cp.hdr.white != float32(cp.d.white) {
+		cp.hdr = newHDRToSDR(float32(cp.d.white))
+	}
+	cp.hdr.copy(cp.frame, src, pitch, r)
 }
