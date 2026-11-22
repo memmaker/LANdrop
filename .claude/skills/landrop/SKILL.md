@@ -14,8 +14,16 @@ same **passphrase** as this machine. Peers: `list_peers`; the id is
 ## Tools
 
 `list_peers`, `status` (incl. `build`), `log`, `exec`, `launch_app`,
-`screenshot`, `send_input`, `put_file`, `get_file`, `send_file`, `hotspot`,
-`disk_free`, `update_peer`.
+`screenshot`, `send_input`, `clipboard`, `open_screen`, `put_file`,
+`get_file`, `send_file`, `hotspot`, `disk_free`, `update_peer`.
+
+- GUI control: `screenshot`, then `send_input` with `mouse` (move, click,
+  double, down/up for drags, scroll) at `x`,`y` = pixel / screenshot size
+  (0..1), plus `text`/`key`.
+- `clipboard {peer, text?}` reads, or sets then reads, the text clipboard.
+- `open_screen {peer}` opens a viewer window here, for the human.
+- `put_file`/`get_file` are delta copies patched in place; `sent` in the
+  reply is what crossed the network (0 = already identical).
 
 ## Which build runs where
 
