@@ -30,7 +30,7 @@ type diskOut struct {
 type execIn struct {
 	Peer    string    `json:"peer" jsonschema:"peer id or display name, from list_peers"`
 	Line    string    `json:"line,omitempty" jsonschema:"command line, run through shell; passed verbatim"`
-	Shell   execShell `json:"shell,omitempty" jsonschema:"shell for line: default cmd on Windows and sh on macOS; powershell (Windows) is sent base64-encoded, so quotes and pipes inside it are safe"`
+	Shell   execShell `json:"shell,omitempty" jsonschema:"shell for line. Windows: cmd (default), powershell, pwsh. macOS: sh (default), zsh, bash, pwsh. PowerShell runs line as a script file, so quotes, pipes and multiple lines are safe"`
 	Argv    []string  `json:"argv,omitempty" jsonschema:"instead of line: program and arguments, run without any shell (no quoting needed)"`
 	Dir     string    `json:"dir,omitempty" jsonschema:"working directory"`
 	Timeout int       `json:"timeout,omitempty" jsonschema:"timeout in seconds (default 60)"`

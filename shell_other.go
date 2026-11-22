@@ -4,22 +4,16 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"os/exec"
 )
 
-// shellCommand runs line through sh.
-func shellCommand(ctx context.Context, sh execShell, line string) (*exec.Cmd, error) {
-	if sh != shellDefault && sh != shellSh {
-		return nil, fmt.Errorf("shell %q is not available on this machine (sh)", sh)
-	}
-	return exec.CommandContext(ctx, "sh", "-c", line), nil
-}
+const defaultShell = shellSh
 
-// argvCommand runs argv without a shell.
-func argvCommand(ctx context.Context, argv []string) *exec.Cmd {
-	return exec.CommandContext(ctx, argv[0], argv[1:]...)
-}
+var shells = []execShell{shellSh, shellZsh, shellBash, shellPwsh}
+
+func hideWindow(*exec.Cmd) {}
+
+func cmdCommand(context.Context, string) *exec.Cmd { panic("cmd is not in shells here") }
 
 // revealFile shows path selected in Finder.
 func revealFile(path string) error { return exec.Command("open", "-R", path).Run() }

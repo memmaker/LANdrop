@@ -29,24 +29,18 @@ type execArgs struct {
 	Timeout int       `json:"timeout,omitempty"` // seconds; 0 => 60
 }
 
-type execShell string
-
-const (
-	shellDefault    execShell = ""
-	shellCmd        execShell = "cmd"
-	shellPowerShell execShell = "powershell" // Windows: -EncodedCommand, so quotes and pipes pass untouched
-	shellSh         execShell = "sh"
-)
-
 // command builds the process for a: argv directly, or Line through its shell.
-func (a execArgs) command(ctx context.Context) (*exec.Cmd, error) {
+// cleanup runs after the process has exited.
+func (a execArgs) command(ctx context.Context) (cmd *exec.Cmd, cleanup func(), err error) {
 	switch {
 	case len(a.Argv) > 0 && a.Line != "":
-		return nil, fmt.Errorf("give line or argv, not both")
+		return nil, nil, fmt.Errorf("give line or argv, not both")
 	case len(a.Argv) > 0:
-		return argvCommand(ctx, a.Argv), nil
+		cmd := exec.CommandContext(ctx, a.Argv[0], a.Argv[1:]...)
+		hideWindow(cmd)
+		return cmd, func() {}, nil
 	case a.Line == "":
-		return nil, fmt.Errorf("empty command")
+		return nil, nil, fmt.Errorf("empty command")
 	}
 	return shellCommand(ctx, a.Shell, a.Line)
 }
@@ -425,10 +419,11 @@ func runExec(a execArgs, from string) ctrlResp {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
-	cmd, err := a.command(ctx)
+	cmd, cleanup, err := a.command(ctx)
 	if err != nil {
 		return ctrlResp{Err: err.Error()}
 	}
+	defer cleanup()
 	id := registerJob(cancel, jobInfo{From: from, Line: a.label(), Started: time.Now()})
 	defer unregisterJob(id)
 	cmd.Dir = a.Dir
