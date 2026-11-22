@@ -68,14 +68,14 @@ func downloadsDir() string {
 
 type header struct {
 	Type string `json:"type"` // "chat" | "file" | "control" | "hotspot" | "disk"
-	// Delta: the sender of a file speaks delta copy (delta.go). A receiver
-	// without it answers with a plain resume offset instead.
-	Delta bool   `json:"delta,omitempty"`
-	From  string `json:"from"`
-	Text  string `json:"text,omitempty"`
-	Name  string `json:"name,omitempty"`
-	Size  int64  `json:"size,omitempty"`
-	Xfer  string `json:"xfer,omitempty"` // transfer timestamp; groups files of one drop
+	// Stream: the sender of a file speaks the streaming delta copy (delta.go).
+	// A receiver without it answers with a plain resume offset instead.
+	Stream bool   `json:"stream,omitempty"`
+	From   string `json:"from"`
+	Text   string `json:"text,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Size   int64  `json:"size,omitempty"`
+	Xfer   string `json:"xfer,omitempty"` // transfer timestamp; groups files of one drop
 
 	// request fields (Type == "control" or "hotspot")
 	Op   string          `json:"op,omitempty"`   // e.g. "exec", "launch"; hotspot: see hotspot.go
@@ -846,8 +846,8 @@ type progress struct {
 	peer  string       // display name of the other side
 	n     atomic.Int64 // bytes done; read by status while the transfer writes
 	of    int64
-	conn  net.Conn
-	moved atomic.Int64 // when bytes last moved (unix nanoseconds), for the stall watchdog
+	conns map[net.Conn]struct{} // connections carrying it (several for a parallel folder copy); guarded by xferMu
+	moved atomic.Int64          // when bytes last moved (unix nanoseconds), for the stall watchdog
 	// cancelled is set by the Cancel button, to tell a user's cancel from a
 	// connection that was dropped and should resume.
 	cancelled atomic.Bool
@@ -861,11 +861,14 @@ type progress struct {
 // newProgress starts a transfer row: name is what it shows, path the local
 // file or folder its link opens.
 func newProgress(w io.Writer, c net.Conn, dir direction, name, path, peer string, n, of int64) *progress {
-	p := &progress{w: w, conn: c, dir: dir, name: name, path: path, peer: peer, of: of, from: n, start: time.Now()}
+	p := &progress{w: w, conns: map[net.Conn]struct{}{}, dir: dir, name: name, path: path, peer: peer, of: of, from: n, start: time.Now()}
 	p.n.Store(n)
 	p.moved.Store(time.Now().UnixNano())
 	xferMu.Lock()
 	xfers[p] = struct{}{}
+	if c != nil {
+		p.conns[c] = struct{}{}
+	}
 	xferMu.Unlock()
 	if !gui {
 		return p
@@ -883,38 +886,33 @@ func newProgress(w io.Writer, c net.Conn, dir direction, name, path, peer string
 }
 
 // cancel is the Cancel button: it marks the transfer cancelled and drops its
-// current connection.
+// connections.
 func (p *progress) cancel() {
 	p.cancelled.Store(true)
 	xferMu.Lock()
 	defer xferMu.Unlock()
-	if p.conn != nil {
-		p.conn.Close()
+	p.dropConns()
+}
+
+// dropConns closes every connection of p. Callers hold xferMu.
+func (p *progress) dropConns() {
+	for c := range p.conns {
+		c.Close()
 	}
 }
 
-// setConn points the transfer at the connection now carrying it (nil between
-// the files of a folder copy, so hashing the next one is not a stall).
-func (p *progress) setConn(c net.Conn) {
-	if p == nil {
-		return
-	}
+// addConn and removeConn track a connection carrying p while it does.
+func (p *progress) addConn(c net.Conn) {
 	xferMu.Lock()
 	defer xferMu.Unlock()
-	p.conn = c
+	p.conns[c] = struct{}{}
 	p.moved.Store(time.Now().UnixNano())
 }
 
-// countingWriter writes to w and counts the bytes on p (which may be nil).
-type countingWriter struct {
-	w io.Writer
-	p *progress
-}
-
-func (c countingWriter) Write(b []byte) (int, error) {
-	n, err := c.w.Write(b)
-	c.p.add(int64(n))
-	return n, err
+func (p *progress) removeConn(c net.Conn) {
+	xferMu.Lock()
+	defer xferMu.Unlock()
+	delete(p.conns, c)
 }
 
 func (p *progress) done() {
@@ -977,7 +975,7 @@ func send(p *peer, h header, body *os.File) error {
 		return err
 	}
 	defer c.Close()
-	h.Delta = body != nil
+	h.Stream = body != nil
 	if err := json.NewEncoder(c).Encode(h); err != nil {
 		return err
 	}
@@ -985,14 +983,16 @@ func send(p *peer, h header, body *os.File) error {
 		return nil
 	}
 	var off fileOffer
-	if err := json.NewDecoder(c).Decode(&off); err != nil {
+	dec := json.NewDecoder(c)
+	if err := dec.Decode(&off); err != nil {
 		return err
 	}
-	if off.Delta {
+	if off.Stream {
 		setWaiting(body, nil)
 		pr := newProgress(c, c, sending, h.Name, body.Name(), p.Name, 0, h.Size)
 		defer pr.done()
-		_, err := deltaSend(c, body, h.Size, off.Sums, pr)
+		// The block sums follow the offer at once; the decoder may hold some.
+		_, err := deltaSend(io.MultiReader(dec.Buffered(), c), c, body, h.Size, pr)
 		if pr.cancelled.Load() {
 			return errCancelled
 		}
@@ -1013,12 +1013,11 @@ func send(p *peer, h header, body *os.File) error {
 
 var errCancelled = errors.New("cancelled")
 
-// fileOffer is a file receiver's first reply: the block sums of what it already
-// has (Delta), or for a sender without delta support the bytes it has (Offset).
+// fileOffer is a file receiver's first reply: Stream when the delta copy
+// follows, or for a sender without it the bytes it already has (Offset).
 type fileOffer struct {
-	Offset int64  `json:"offset"`
-	Delta  bool   `json:"delta,omitempty"`
-	Sums   []byte `json:"sums,omitempty"`
+	Offset int64 `json:"offset"`
+	Stream bool  `json:"stream,omitempty"`
 }
 
 // How long a send keeps trying to reach its peer again without making progress.
@@ -1065,10 +1064,10 @@ func watchStalls() {
 	for ; ; time.Sleep(2 * time.Second) {
 		xferMu.Lock()
 		for p := range xfers {
-			if p.conn != nil && time.Since(time.Unix(0, p.moved.Load())) > stallTimeout {
+			if len(p.conns) > 0 && time.Since(time.Unix(0, p.moved.Load())) > stallTimeout {
 				appendLog(p.name + " stalled, reconnecting")
 				p.moved.Store(time.Now().UnixNano()) // once per stall
-				p.conn.Close()
+				p.dropConns()
 			}
 		}
 		xferMu.Unlock()
@@ -1081,9 +1080,7 @@ func interruptTransfers() {
 	xferMu.Lock()
 	defer xferMu.Unlock()
 	for p := range xfers {
-		if p.conn != nil {
-			p.conn.Close()
-		}
+		p.dropConns()
 	}
 }
 
@@ -1163,14 +1160,8 @@ func handle(c net.Conn) {
 		if st, _ := f.Stat(); st != nil {
 			have = min(st.Size(), h.Size)
 		}
-		offer := fileOffer{Offset: have, Delta: h.Delta}
-		if h.Delta {
-			if offer.Sums, err = blockSums(f, have); err != nil {
-				f.Close()
-				appendLog("error: " + err.Error())
-				return
-			}
-		} else { // old sender: plain resume from the end of the partial file
+		offer := fileOffer{Offset: have, Stream: h.Stream}
+		if !h.Stream { // old sender: plain resume from the end of the partial file
 			f.Truncate(have)
 			f.Seek(have, io.SeekStart)
 		}
@@ -1181,9 +1172,9 @@ func handle(c net.Conn) {
 		appendLog(fmt.Sprintf("receiving %s (%s) from %s, %s already here", name, humanBytes(float64(h.Size)), h.From, humanBytes(float64(have))))
 		t := time.Now()
 		var n int64
-		if h.Delta {
+		if h.Stream {
 			pr := newProgress(f, c, receiving, name, part, h.From, 0, h.Size)
-			n, err = deltaRecv(r, f, h.Size, pr)
+			n, err = deltaRecv(r, c, f, h.Size, pr)
 			pr.done()
 		} else {
 			pr := newProgress(f, c, receiving, name, part, h.From, have, h.Size)

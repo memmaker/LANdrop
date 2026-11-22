@@ -96,8 +96,9 @@ highest privileges).
 ## Delta copy
 
 Every transfer (drops, `push`, `pull`) is a delta copy: the receiver
-hashes the 1 MiB blocks it already has, the sender sends only blocks that
-differ, and the file is patched in place. An interrupted transfer resumes the
+streams hashes of the 1 MiB blocks it already has while the sender hashes its
+own at the same time, the sender sends only blocks that differ, and the file is
+patched in place. An interrupted transfer resumes the
 same way, and re-copying an unchanged file sends nothing.
 
 `push`/`pull` also take a folder. `mode` picks how:
@@ -106,6 +107,12 @@ same way, and re-copying an unchanged file sends nothing.
   the destination. A file on one side that is a folder on the other is an error.
 - `mirror`: also removes what the source lacks (and replaces type conflicts),
   so both trees end identical. Only differing blocks cross the network.
+
+`push`/`pull` skip a file whose destination has the same size and
+modification time (within 2 s); copied files get the source's time, so a
+second run over an unchanged tree only scans. `checksum: true` compares every
+file by block hash instead. Files go over `connections` parallel connections
+(default 4, 1 = one at a time), each carrying many files.
 
 Symlinks and special files are skipped.
 

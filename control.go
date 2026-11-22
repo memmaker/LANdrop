@@ -144,18 +144,9 @@ type logArgs struct {
 	Lines int `json:"lines,omitempty"` // newest n lines; 0 => all kept
 }
 
-type putArgs struct {
-	Path string `json:"path"` // destination path on the peer
-	Size int64  `json:"size"`
-	// Delta: the sender speaks delta copy; the peer answers with block sums
-	// of the existing file and patches it in place.
-	Delta bool `json:"delta,omitempty"`
-}
-
-type getArgs struct {
-	Path  string `json:"path"` // source path on the peer
-	Delta bool   `json:"delta,omitempty"`
-	Sums  []byte `json:"sums,omitempty"` // block sums of the requester's copy
+// updateArgs announces a LANdrop binary of Size bytes (op "update").
+type updateArgs struct {
+	Size int64 `json:"size"`
 }
 
 // ctrlResp is the reply to any control request.
@@ -164,23 +155,21 @@ type ctrlResp struct {
 	Err  string `json:"err,omitempty"`
 	Out  string `json:"out,omitempty"`
 	Code int    `json:"code"`
-	N    int64  `json:"n,omitempty"`    // byte count, for put/get
+	N    int64  `json:"n,omitempty"`    // byte count of a push/pull source
 	Sent int64  `json:"sent,omitempty"` // file bytes that crossed the network (delta copy)
-	// Folder sync: files copied (N is their total size) and entries removed.
+	// push/pull: files compared or copied, files skipped by the quick check,
+	// entries removed (mirror).
 	Files   int `json:"files,omitempty"`
+	Skipped int `json:"skipped,omitempty"`
 	Removed int `json:"removed,omitempty"`
 	// For list: whether the path exists, is a folder, and the tree below it.
 	Exists  bool        `json:"exists,omitempty"`
 	IsDir   bool        `json:"is_dir,omitempty"`
 	Entries []scanEntry `json:"entries,omitempty"`
-	// Delta: this side speaks delta copy for the put/get in progress; Sums are
-	// its block sums for a put.
-	Delta bool     `json:"delta,omitempty"`
-	Sums  []byte   `json:"sums,omitempty"`
-	Img   []byte   `json:"img,omitempty"`  // PNG, for screenshot (JSON-encoded as base64)
-	Stat  *status  `json:"stat,omitempty"` // for status
-	Log   []string `json:"log,omitempty"`  // for log
-	Free  uint64   `json:"free,omitempty"` // for a disk request
+	Img     []byte      `json:"img,omitempty"`  // PNG, for screenshot (JSON-encoded as base64)
+	Stat    *status     `json:"stat,omitempty"` // for status
+	Log     []string    `json:"log,omitempty"`  // for log
+	Free    uint64      `json:"free,omitempty"` // for a disk request
 }
 
 // handleDisk answers a "disk" request: the bytes left where received files
@@ -315,12 +304,14 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 		var a logArgs
 		json.Unmarshal(h.Data, &a)
 		reply(ctrlResp{OK: true, Log: lastLog(a.Lines)})
-	case "put":
-		var a putArgs
-		json.Unmarshal(h.Data, &a)
-		recvFile(c, r, reply, a, h.From)
+	case string(opPushFiles):
+		reply(ctrlResp{OK: true}) // session open; files follow
+		serveIncoming(c, r, h.From)
+	case string(opPullFiles):
+		reply(ctrlResp{OK: true})
+		serveOutgoing(c, r, h.From)
 	case "update":
-		var a putArgs
+		var a updateArgs
 		json.Unmarshal(h.Data, &a)
 		reply(ctrlResp{OK: true}) // ready; sender starts streaming
 		if err := installUpdate(r, a.Size); err != nil {
@@ -329,20 +320,12 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 		}
 		reply(ctrlResp{OK: true, N: a.Size})
 		restartSoon()
-	case "get":
-		var a getArgs
-		json.Unmarshal(h.Data, &a)
-		sendFile(c, reply, a, h.From)
 	case "scan":
 		var a scanArgs
 		json.Unmarshal(h.Data, &a)
 		exists, isDir, entries, err := scanTree(a.Path)
 		if err != nil {
 			reply(ctrlResp{Err: err.Error()})
-			return
-		}
-		if !isDir && len(entries) == 1 { // a file: its size, no entries
-			reply(ctrlResp{OK: true, Exists: exists, N: entries[0].Size})
 			return
 		}
 		reply(ctrlResp{OK: true, Exists: exists, IsDir: isDir, Entries: entries})
@@ -372,60 +355,6 @@ func expandHome(p string) string {
 	return p
 }
 
-// recvFile (op "put") writes an incoming byte stream to an explicit path. It
-// acks readiness, reads exactly a.Size bytes, then reports the final status.
-func recvFile(c net.Conn, r *bufio.Reader, reply func(ctrlResp), a putArgs, from string) {
-	path := expandHome(a.Path)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		reply(ctrlResp{Err: err.Error()})
-		return
-	}
-	if a.Delta { // patch the existing file in place
-		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
-		if err != nil {
-			reply(ctrlResp{Err: err.Error()})
-			return
-		}
-		defer f.Close()
-		have := int64(0)
-		if st, err := f.Stat(); err == nil {
-			have = min(st.Size(), a.Size)
-		}
-		sums, err := blockSums(f, have)
-		if err != nil {
-			reply(ctrlResp{Err: err.Error()})
-			return
-		}
-		reply(ctrlResp{OK: true, Delta: true, Sums: sums})
-		pr := newProgress(f, c, receiving, filepath.Base(path), path, from, 0, a.Size)
-		defer pr.done()
-		n, err := deltaRecv(r, f, a.Size, pr)
-		if err != nil {
-			reply(ctrlResp{Err: err.Error(), Sent: n})
-			return
-		}
-		logCopied("received ", path, " from ", from, a.Size, n)
-		reply(ctrlResp{OK: true, N: a.Size, Sent: n})
-		return
-	}
-	f, err := os.Create(path)
-	if err != nil {
-		reply(ctrlResp{Err: err.Error()})
-		return
-	}
-	defer f.Close()
-	reply(ctrlResp{OK: true}) // ready; sender starts streaming
-	pr := newProgress(f, c, receiving, filepath.Base(path), path, from, 0, a.Size)
-	defer pr.done()
-	n, err := io.CopyN(pr, r, a.Size)
-	if err != nil {
-		reply(ctrlResp{Err: err.Error(), N: n})
-		return
-	}
-	logCopied("received ", path, " from ", from, a.Size, n)
-	reply(ctrlResp{OK: true, N: n})
-}
-
 // logCopied logs a file this side received or served for a push/pull, with a
 // link. Files already identical (nothing crossed the network) are not logged,
 // so re-syncing a large folder does not flood the log.
@@ -434,35 +363,6 @@ func logCopied(verb, path, dir, peer string, size, sent int64) {
 		return
 	}
 	appendFileLog(verb, path, fmt.Sprintf("%s%s (%s, %s sent)", dir, peer, humanBytes(float64(size)), humanBytes(float64(sent))))
-}
-
-// sendFile (op "get") streams an explicit path back to the requester: a status
-// with the size, then the raw bytes.
-func sendFile(c net.Conn, reply func(ctrlResp), a getArgs, to string) {
-	f, err := os.Open(expandHome(a.Path))
-	if err != nil {
-		reply(ctrlResp{Err: err.Error()})
-		return
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || st.IsDir() {
-		reply(ctrlResp{Err: "not a regular file"})
-		return
-	}
-	pr := newProgress(c, c, sending, filepath.Base(f.Name()), f.Name(), to, 0, st.Size())
-	defer pr.done()
-	if a.Delta {
-		reply(ctrlResp{OK: true, N: st.Size(), Delta: true})
-		if n, err := deltaSend(c, f, st.Size(), a.Sums, pr); err == nil {
-			logCopied("sent ", f.Name(), " to ", to, st.Size(), n)
-		}
-		return
-	}
-	reply(ctrlResp{OK: true, N: st.Size()})
-	if n, err := io.Copy(pr, f); err == nil {
-		logCopied("sent ", f.Name(), " to ", to, st.Size(), n)
-	}
 }
 
 func runExec(a execArgs, from string) ctrlResp {
@@ -541,9 +441,8 @@ func request(p *peer, typ, op string, data any) (ctrlResp, error) {
 	return r, nil
 }
 
-// putFile streams a local file to p with control op "put" (written at remote)
-// or "update" (installed as p's new LANdrop binary), counting on pr (may be nil).
-func putFile(p *peer, op, local, remote string, pr *progress) (ctrlResp, error) {
+// sendUpdate streams a local LANdrop binary to p, which installs it and restarts.
+func sendUpdate(p *peer, local string) (ctrlResp, error) {
 	f, err := os.Open(local)
 	if err != nil {
 		return ctrlResp{}, err
@@ -558,8 +457,8 @@ func putFile(p *peer, op, local, remote string, pr *progress) (ctrlResp, error) 
 		return ctrlResp{}, err
 	}
 	defer c.Close()
-	raw, _ := json.Marshal(putArgs{Path: remote, Size: st.Size(), Delta: op == "put"})
-	h := header{Type: "control", From: myName(), Op: op, Pass: remotePass(), Data: raw}
+	raw, _ := json.Marshal(updateArgs{Size: st.Size()})
+	h := header{Type: "control", From: myName(), Op: "update", Pass: remotePass(), Data: raw}
 	if err := json.NewEncoder(c).Encode(h); err != nil {
 		return ctrlResp{}, err
 	}
@@ -571,13 +470,7 @@ func putFile(p *peer, op, local, remote string, pr *progress) (ctrlResp, error) 
 	if !ack.OK {
 		return ack, nil
 	}
-	pr.setConn(c)
-	defer pr.setConn(nil)
-	if ack.Delta {
-		if _, err := deltaSend(c, f, st.Size(), ack.Sums, pr); err != nil {
-			return ctrlResp{}, err
-		}
-	} else if _, err := io.Copy(countingWriter{c, pr}, f); err != nil {
+	if _, err := io.Copy(c, f); err != nil {
 		return ctrlResp{}, err
 	}
 	var done ctrlResp
@@ -585,66 +478,6 @@ func putFile(p *peer, op, local, remote string, pr *progress) (ctrlResp, error) 
 		return ctrlResp{}, err
 	}
 	return done, nil
-}
-
-// getFile pulls remote from p and writes it to the local path, counting on pr
-// (may be nil).
-func getFile(p *peer, remote, local string, pr *progress) (ctrlResp, error) {
-	if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
-		return ctrlResp{}, err
-	}
-	f, err := os.OpenFile(local, os.O_RDWR|os.O_CREATE, 0o644) // patched in place
-	if err != nil {
-		return ctrlResp{}, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return ctrlResp{}, err
-	}
-	sums, err := blockSums(f, st.Size())
-	if err != nil {
-		return ctrlResp{}, err
-	}
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
-	if err != nil {
-		return ctrlResp{}, err
-	}
-	defer c.Close()
-	raw, _ := json.Marshal(getArgs{Path: remote, Delta: true, Sums: sums})
-	h := header{Type: "control", From: myName(), Op: "get", Pass: remotePass(), Data: raw}
-	if err := json.NewEncoder(c).Encode(h); err != nil {
-		return ctrlResp{}, err
-	}
-	c.SetReadDeadline(time.Now().Add(10 * time.Minute))
-	dec := json.NewDecoder(c)
-	var resp ctrlResp
-	if err := dec.Decode(&resp); err != nil {
-		return ctrlResp{}, err
-	}
-	if !resp.OK {
-		return resp, nil
-	}
-	pr.setConn(c)
-	defer pr.setConn(nil)
-	// Bytes the decoder read past the JSON status are the start of the file.
-	src := io.MultiReader(dec.Buffered(), c)
-	if resp.Delta {
-		n, err := deltaRecv(src, f, resp.N, pr)
-		if err != nil {
-			return ctrlResp{}, err
-		}
-		return ctrlResp{OK: true, N: resp.N, Sent: n}, nil
-	}
-	// peer without delta copy: plain full copy
-	if err := f.Truncate(0); err != nil {
-		return ctrlResp{}, err
-	}
-	n, err := io.CopyN(countingWriter{f, pr}, src, resp.N)
-	if err != nil {
-		return ctrlResp{}, err
-	}
-	return ctrlResp{OK: true, N: n}, nil
 }
 
 // findPeer resolves an agent-supplied identifier (peer ID or display name) to a

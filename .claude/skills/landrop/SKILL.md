@@ -25,7 +25,9 @@ same **passphrase** as this machine. Peers: `list_peers`; the id is
 - `push`/`pull` are delta copies patched in place; `sent` in the
   reply is what crossed the network (0 = already identical).
   Both take folders too: `mode` `additive` (default, never deletes) or
-  `mirror` (exact copy, deletes extras); reply adds `files`, `removed`.
+  `mirror` (exact copy, deletes extras); reply adds `files`, `skipped`,
+  `removed`. Same size + mtime = skipped unless `checksum: true`;
+  `connections` (default 4, 1..16) sets parallelism.
   While running they show in `status` transfers (a folder is one row).
 
 ## Which build runs where

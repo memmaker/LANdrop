@@ -75,17 +75,28 @@ type updateIn struct {
 }
 
 type putIn struct {
-	Peer   string   `json:"peer" jsonschema:"peer id or display name, from list_peers"`
-	Local  string   `json:"local" jsonschema:"source file or folder on this (gateway) machine"`
-	Remote string   `json:"remote" jsonschema:"destination file or folder path on the peer (~ allowed)"`
-	Mode   syncMode `json:"mode,omitempty" jsonschema:"for a folder: additive (default) creates and updates, never removes; mirror also removes what the source lacks, leaving an exact copy"`
+	Peer   string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	Local  string `json:"local" jsonschema:"source file or folder on this (gateway) machine"`
+	Remote string `json:"remote" jsonschema:"destination file or folder path on the peer (~ allowed)"`
+	syncIn
 }
 
 type getIn struct {
-	Peer   string   `json:"peer" jsonschema:"peer id or display name, from list_peers"`
-	Remote string   `json:"remote" jsonschema:"source file or folder on the peer (~ allowed)"`
-	Local  string   `json:"local" jsonschema:"destination file or folder path on this (gateway) machine"`
-	Mode   syncMode `json:"mode,omitempty" jsonschema:"for a folder: additive (default) creates and updates, never removes; mirror also removes what the source lacks, leaving an exact copy"`
+	Peer   string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	Remote string `json:"remote" jsonschema:"source file or folder on the peer (~ allowed)"`
+	Local  string `json:"local" jsonschema:"destination file or folder path on this (gateway) machine"`
+	syncIn
+}
+
+// syncIn are the options push and pull share.
+type syncIn struct {
+	Mode        syncMode `json:"mode,omitempty" jsonschema:"for a folder: additive (default) creates and updates, never removes; mirror also removes what the source lacks, leaving an exact copy"`
+	Checksum    bool     `json:"checksum,omitempty" jsonschema:"compare every file by block hash even when size and modification time match (slower; reads every file on both sides)"`
+	Connections int      `json:"connections,omitempty" jsonschema:"parallel connections, 1 to 16; default 4; 1 = one file at a time"`
+}
+
+func (in syncIn) opts() syncOpts {
+	return syncOpts{Mode: cmp.Or(in.Mode, syncAdditive), Checksum: in.Checksum, Conns: cmp.Or(in.Connections, defaultConns)}
 }
 
 type statusIn struct {
@@ -306,13 +317,13 @@ func startMCP() {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "push",
-		Description: "Copy a file or a whole folder from this machine to a peer at an explicit destination path. Delta copy: only 1 MiB blocks that differ from what is already there are sent, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything on the peer, mode mirror makes the peer folder an exact copy. Every file is compared by SHA-256 per block, never by size or time. Reply: n = bytes of the source, sent = bytes that crossed the network, files = files checked, removed = entries deleted (mirror). Symlinks are skipped."},
+		Description: "Copy a file or a whole folder from this machine to a peer at an explicit destination path. Delta copy: only 1 MiB blocks that differ from what is already there are sent, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything on the peer, mode mirror makes the peer folder an exact copy. A file whose destination has the same size and modification time (within 2 s) is skipped unless checksum is set; copied files get the source's modification time. Files go over `connections` parallel connections (default 4). Reply: n = bytes of the source, sent = bytes that crossed the network, files = files compared or copied, skipped = files unchanged by size and time, removed = entries deleted (mirror). Symlinks are skipped."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in putIn) (*mcp.CallToolResult, ctrlResp, error) {
 			p, err := findPeer(in.Peer)
 			if err != nil {
 				return nil, ctrlResp{}, err
 			}
-			r, err := push(p, in.Local, in.Remote, cmp.Or(in.Mode, syncAdditive))
+			r, err := push(p, in.Local, in.Remote, in.opts())
 			return nil, r, err
 		})
 
@@ -323,18 +334,18 @@ func startMCP() {
 			if err != nil {
 				return nil, ctrlResp{}, err
 			}
-			r, err := putFile(p, "update", in.Local, "", nil)
+			r, err := sendUpdate(p, in.Local)
 			return nil, r, err
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "pull",
-		Description: "Copy a file or a whole folder from a peer to an explicit destination path on this machine. Delta copy: only blocks that differ from the local copy are fetched, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything here, mode mirror makes the local folder an exact copy. Every file is compared by SHA-256 per block, never by size or time. Reply: n = bytes of the source, sent = bytes that crossed the network, files = files checked, removed = entries deleted (mirror). Symlinks are skipped."},
+		Description: "Copy a file or a whole folder from a peer to an explicit destination path on this machine. Delta copy: only blocks that differ from the local copy are fetched, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything here, mode mirror makes the local folder an exact copy. A file whose destination has the same size and modification time (within 2 s) is skipped unless checksum is set; copied files get the source's modification time. Files go over `connections` parallel connections (default 4). Reply: n = bytes of the source, sent = bytes that crossed the network, files = files compared or copied, skipped = files unchanged by size and time, removed = entries deleted (mirror). Symlinks are skipped."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in getIn) (*mcp.CallToolResult, ctrlResp, error) {
 			p, err := findPeer(in.Peer)
 			if err != nil {
 				return nil, ctrlResp{}, err
 			}
-			r, err := pull(p, in.Remote, in.Local, cmp.Or(in.Mode, syncAdditive))
+			r, err := pull(p, in.Remote, in.Local, in.opts())
 			return nil, r, err
 		})
 

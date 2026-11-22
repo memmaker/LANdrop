@@ -2,33 +2,39 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-// deltaCopy runs a delta from src over old and returns the result and bytes sent.
+// deltaCopy runs a delta from src over old, both ends at once as on a real
+// connection, and returns the result and bytes sent.
 func deltaCopy(t *testing.T, old, src []byte) ([]byte, int64) {
 	path := filepath.Join(t.TempDir(), "f")
 	os.WriteFile(path, old, 0o644)
 	f, _ := os.OpenFile(path, os.O_RDWR, 0)
 	defer f.Close()
-	sums, err := blockSums(f, int64(min(len(old), len(src)))) // as the callers do
-	if err != nil {
-		t.Fatal(err)
+	sumsR, sumsW := io.Pipe() // receiver -> sender
+	dataR, dataW := io.Pipe() // sender -> receiver
+	type res struct {
+		n   int64
+		err error
 	}
-	var wire bytes.Buffer
-	sent, err := deltaSend(&wire, bytes.NewReader(src), int64(len(src)), sums, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := deltaRecv(&wire, f, int64(len(src)), nil)
-	if err != nil || got != sent {
-		t.Fatalf("recv %d of %d: %v", got, sent, err)
+	done := make(chan res, 1)
+	go func() {
+		n, err := deltaSend(sumsR, dataW, bytes.NewReader(src), int64(len(src)), nil)
+		dataW.CloseWithError(err)
+		done <- res{n, err}
+	}()
+	got, err := deltaRecv(dataR, sumsW, f, int64(len(src)), nil)
+	s := <-done
+	if err != nil || s.err != nil || got != s.n {
+		t.Fatalf("recv %d of %d: %v / %v", got, s.n, err, s.err)
 	}
 	out, _ := os.ReadFile(path)
-	return out, sent
+	return out, s.n
 }
 
 func TestDelta(t *testing.T) {

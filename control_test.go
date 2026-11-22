@@ -31,34 +31,60 @@ func ctrlListener(t *testing.T) *peer {
 	return &peer{Addr: "127.0.0.1", beacon: beacon{Port: ln.Addr().(*net.TCPAddr).Port, Name: "peer"}}
 }
 
-// Round-trips a file out to a peer (put) and back (get), checking the bytes
-// survive the JSON-status-then-stream framing on one connection.
+// Pushes a folder to a peer and pulls it back over parallel sessions; a
+// re-run skips every file by size and mtime, checksum compares them all.
 func TestControlFiles(t *testing.T) {
 	self.Name = "tester"
 	remoteOn, remotePw = true, "secret"
 	p := ctrlListener(t)
 
 	dir := t.TempDir()
-	data := bytes.Repeat([]byte("landrop-files-0123456789"), 5000) // ~117 KB
-	src := filepath.Join(dir, "src.bin")
-	if err := os.WriteFile(src, data, 0o644); err != nil {
-		t.Fatal(err)
+	src := filepath.Join(dir, "src")
+	files := map[string][]byte{
+		"a.bin":     bytes.Repeat([]byte("landrop-files-0123456789"), 100000), // ~2.4 MB, 3 blocks
+		"sub/b.txt": []byte("small"),
+		"sub/empty": nil,
+	}
+	for rel, data := range files {
+		path := filepath.Join(src, filepath.FromSlash(rel))
+		os.MkdirAll(filepath.Dir(path), 0o755)
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(root string) {
+		t.Helper()
+		for rel, data := range files {
+			if got, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel))); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("%s in %s: %d bytes, want %d (%v)", rel, root, len(got), len(data), err)
+			}
+		}
+	}
+	o := syncOpts{Mode: syncMirror, Conns: 2}
+	pushed := filepath.Join(dir, "pushed")
+	if r, err := push(p, src, pushed, o); err != nil || r.Files != 3 {
+		t.Fatalf("push: %+v err=%v", r, err)
+	}
+	check(pushed)
+	if r, err := push(p, src, pushed, o); err != nil || r.Files != 0 || r.Skipped != 3 || r.Sent != 0 {
+		t.Fatalf("re-push not skipped: %+v err=%v", r, err)
+	}
+	o.Checksum = true
+	if r, err := push(p, src, pushed, o); err != nil || r.Files != 3 || r.Sent != 0 {
+		t.Fatalf("checksum push: %+v err=%v", r, err)
 	}
 
-	pushed := filepath.Join(dir, "pushed.bin")
-	if r, err := putFile(p, "put", src, pushed, nil); err != nil || !r.OK {
-		t.Fatalf("put: %+v err=%v", r, err)
+	pulled := filepath.Join(dir, "pulled")
+	if r, err := pull(p, pushed, pulled, syncOpts{Mode: syncAdditive, Conns: 1}); err != nil || r.Files != 3 {
+		t.Fatalf("pull: %+v err=%v", r, err)
 	}
-	if got, _ := os.ReadFile(pushed); !bytes.Equal(got, data) {
-		t.Fatalf("put mismatch: got %d bytes, want %d", len(got), len(data))
+	check(pulled)
+	one := filepath.Join(dir, "one.bin")
+	if r, err := pull(p, filepath.Join(pushed, "a.bin"), one, syncOpts{Mode: syncAdditive, Conns: 1}); err != nil || r.Files != 1 {
+		t.Fatalf("pull file: %+v err=%v", r, err)
 	}
-
-	pulled := filepath.Join(dir, "pulled.bin")
-	if r, err := getFile(p, pushed, pulled, nil); err != nil || !r.OK {
-		t.Fatalf("get: %+v err=%v", r, err)
-	}
-	if got, _ := os.ReadFile(pulled); !bytes.Equal(got, data) {
-		t.Fatalf("get mismatch: got %d bytes, want %d", len(got), len(data))
+	if got, _ := os.ReadFile(one); !bytes.Equal(got, files["a.bin"]) {
+		t.Fatal("single-file pull mismatch")
 	}
 }
 
