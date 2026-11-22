@@ -46,9 +46,24 @@ type screenshotIn struct {
 }
 
 type inputIn struct {
+	Peer   string      `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	Text   string      `json:"text,omitempty" jsonschema:"literal text to type"`
+	Key    string      `json:"key,omitempty" jsonschema:"one key or chord, e.g. enter, tab, cmd+c, ctrl+shift+t"`
+	Mouse  mouseAction `json:"mouse,omitempty" jsonschema:"mouse action, done before text/key: move, click, double, down, up (down, move..., up = drag), scroll"`
+	X      float64     `json:"x,omitempty" jsonschema:"pointer x, 0..1 across the peer's primary display (screenshot width fraction)"`
+	Y      float64     `json:"y,omitempty" jsonschema:"pointer y, 0..1 down the peer's primary display"`
+	Button string      `json:"button,omitempty" jsonschema:"left (default), right or middle"`
+	DX     float32     `json:"dx,omitempty" jsonschema:"horizontal scroll for mouse=scroll, about 10 per wheel notch"`
+	DY     float32     `json:"dy,omitempty" jsonschema:"vertical scroll for mouse=scroll, about 10 per wheel notch; positive scrolls up"`
+}
+
+type clipIn struct {
+	Peer string  `json:"peer,omitempty" jsonschema:"peer id or display name; empty = this machine"`
+	Text *string `json:"text,omitempty" jsonschema:"if given, set the clipboard to this text first"`
+}
+
+type peerIn struct {
 	Peer string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
-	Text string `json:"text,omitempty" jsonschema:"literal text to type"`
-	Key  string `json:"key,omitempty" jsonschema:"one key or chord, e.g. enter, tab, cmd+c, ctrl+shift+t"`
 }
 
 type updateIn struct {
@@ -113,7 +128,7 @@ func startMCP() {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "status",
-		Description: "Report what a machine is doing right now: running file transfers with progress, running exec jobs, the Wi-Fi mode (router, hotspot-host, hotspot-client), and whether remote control is on. Without a peer it reports this machine."},
+		Description: "Report what a machine is doing right now: running file transfers with progress, running exec jobs, the Wi-Fi mode (router, hotspot-host, hotspot-client), whether remote control is on, and the LANdrop build (git commit and time, marked dirty if built from uncommitted changes). Without a peer it reports this machine."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in statusIn) (*mcp.CallToolResult, status, error) {
 			if in.Peer == "" {
 				return nil, snapshot(), nil
@@ -193,7 +208,7 @@ func startMCP() {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "send_file",
-		Description: "Send a file to a peer's Downloads folder, like dropping it on the window: resumable, and it survives a Wi-Fi mode switch. Returns at once; poll status for progress."},
+		Description: "Send a file to a peer's Downloads folder, like dropping it on the window: resumable by delta copy (only missing or changed blocks are sent), and it survives a Wi-Fi mode switch. Returns at once; poll status for progress."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in sendIn) (*mcp.CallToolResult, status, error) {
 			p, err := findPeer(in.Peer)
 			if err != nil {
@@ -246,18 +261,47 @@ func startMCP() {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "send_input",
-		Description: "Type text or press a key/chord on a peer. On macOS the peer needs the Accessibility permission."},
+		Description: "Control a peer's mouse and keyboard: a mouse action at a position (move, click, double-click, button down/up for drags, scroll), then text to type and/or a key/chord. Positions are fractions 0..1 of the primary display, so a screenshot pixel (px, py) is x = px/width, y = py/height. On macOS the peer needs the Accessibility permission; on Windows LANdrop may need to run elevated."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in inputIn) (*mcp.CallToolResult, ctrlResp, error) {
 			p, err := findPeer(in.Peer)
 			if err != nil {
 				return nil, ctrlResp{}, err
 			}
-			r, err := callControl(p, "input", inputArgs{Text: in.Text, Key: in.Key})
+			r, err := callControl(p, "input", inputArgs{Text: in.Text, Key: in.Key, Mouse: in.Mouse, X: in.X, Y: in.Y, Button: in.Button, DX: in.DX, DY: in.DY})
 			return nil, r, err
 		})
 
+	mcp.AddTool(s, &mcp.Tool{Name: "clipboard",
+		Description: "Read a machine's text clipboard, or set it first when text is given; returns the clipboard text in out. Without a peer it uses this machine."},
+		func(_ context.Context, _ *mcp.CallToolRequest, in clipIn) (*mcp.CallToolResult, ctrlResp, error) {
+			if in.Peer == "" {
+				text, err := clipboard(clipArgs{Text: in.Text})
+				return nil, ctrlResp{OK: err == nil, Out: text}, err
+			}
+			p, err := findPeer(in.Peer)
+			if err != nil {
+				return nil, ctrlResp{}, err
+			}
+			r, err := callControl(p, "clipboard", clipArgs{Text: in.Text})
+			return nil, r, err
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "open_screen",
+		Description: "Open a screen-sharing window on this machine showing a peer's screen with full mouse and keyboard control and a shared clipboard, for the person at this machine (an agent uses screenshot and send_input instead). Several windows to different peers can be open; the focused one gets the keyboard. Returns at once; failures appear in the log."},
+		func(_ context.Context, _ *mcp.CallToolRequest, in peerIn) (*mcp.CallToolResult, ctrlResp, error) {
+			if !gui {
+				return nil, ctrlResp{}, fmt.Errorf("no window: LANdrop runs without its GUI")
+			}
+			p, err := findPeer(in.Peer)
+			if err != nil {
+				return nil, ctrlResp{}, err
+			}
+			go openScreen(p)
+			return nil, ctrlResp{OK: true}, nil
+		})
+
 	mcp.AddTool(s, &mcp.Tool{Name: "put_file",
-		Description: "Copy a file from this machine to a peer at an explicit destination path."},
+		Description: "Copy a file from this machine to a peer at an explicit destination path. Delta copy: only 1 MiB blocks that differ from the file already there are sent, and it is patched in place; re-running after an interruption resumes. n is the file size, sent the bytes that crossed the network."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in putIn) (*mcp.CallToolResult, ctrlResp, error) {
 			p, err := findPeer(in.Peer)
 			if err != nil {
@@ -279,7 +323,7 @@ func startMCP() {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "get_file",
-		Description: "Copy a file from a peer to an explicit destination path on this machine."},
+		Description: "Copy a file from a peer to an explicit destination path on this machine. Delta copy: only blocks that differ from the local file are fetched and it is patched in place; re-running after an interruption resumes. n is the file size, sent the bytes that crossed the network."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in getIn) (*mcp.CallToolResult, ctrlResp, error) {
 			p, err := findPeer(in.Peer)
 			if err != nil {

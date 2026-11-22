@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"fyne.io/fyne/v2"
 )
 
 type execArgs struct {
@@ -33,6 +35,78 @@ type launchArgs struct {
 type inputArgs struct {
 	Text string `json:"text,omitempty"` // literal text to type
 	Key  string `json:"key,omitempty"`  // one key or chord, e.g. "enter", "cmd+c"
+	// Mouse, done before Text/Key: at X, Y (0..1 across the primary display).
+	Mouse  mouseAction `json:"mouse,omitempty"`
+	X      float64     `json:"x,omitempty"`
+	Y      float64     `json:"y,omitempty"`
+	Button string      `json:"button,omitempty"` // left (default), right, middle
+	DX     float32     `json:"dx,omitempty"`     // scroll amount, in screen-sharing scroll units
+	DY     float32     `json:"dy,omitempty"`
+}
+
+type mouseAction string
+
+// mouseSteps is the screen-sharing event sequence each mouse action performs.
+var mouseSteps = map[mouseAction][]evKind{
+	"move":   {evMove},
+	"down":   {evMove, evDown},
+	"up":     {evMove, evUp},
+	"click":  {evMove, evDown, evUp},
+	"double": {evMove, evDown, evUp, evDown, evUp},
+	"scroll": {evMove, evScroll},
+}
+
+var buttonNames = map[string]mouseButton{"": btnLeft, "left": btnLeft, "right": btnRight, "middle": btnMiddle}
+
+// agentInput injects the agent's mouse actions. One injector for all
+// requests, so a "down" in one call and a "move" in the next make a drag.
+var agentInput struct {
+	sync.Mutex
+	injector
+}
+
+func mouseInput(a inputArgs) error {
+	steps, ok := mouseSteps[a.Mouse]
+	if !ok {
+		return fmt.Errorf("unknown mouse action %q", a.Mouse)
+	}
+	b, ok := buttonNames[a.Button]
+	if !ok {
+		return fmt.Errorf("unknown mouse button %q", a.Button)
+	}
+	if a.X < 0 || a.X > 1 || a.Y < 0 || a.Y > 1 {
+		return fmt.Errorf("x and y must be within 0..1")
+	}
+	if err := inputPermission(); err != nil {
+		return err
+	}
+	agentInput.Lock()
+	defer agentInput.Unlock()
+	for _, k := range steps {
+		e := remoteEvent{Kind: k, X: a.X, Y: a.Y, Button: b}
+		if k == evScroll {
+			e.DX, e.DY = a.DX, a.DY
+		}
+		if err := agentInput.inject(e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type clipArgs struct {
+	Text *string `json:"text,omitempty"` // set the clipboard to this first
+}
+
+// clipboard optionally sets this machine's text clipboard and returns it.
+func clipboard(a clipArgs) (string, error) {
+	if !gui {
+		return "", fmt.Errorf("no clipboard without the LANdrop window")
+	}
+	if a.Text != nil {
+		fyne.DoAndWait(func() { fyne.CurrentApp().Clipboard().SetContent(*a.Text) })
+	}
+	return readClipboard(), nil
 }
 
 type screenshotArgs struct {
@@ -176,11 +250,27 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 	case "input":
 		var a inputArgs
 		json.Unmarshal(h.Data, &a)
-		if err := sendInput(a); err != nil {
+		var err error
+		if a.Mouse != "" {
+			err = mouseInput(a)
+		}
+		if err == nil && (a.Text != "" || a.Key != "" || a.Mouse == "") {
+			err = sendInput(a)
+		}
+		if err != nil {
 			reply(ctrlResp{Err: err.Error()})
 			return
 		}
 		reply(ctrlResp{OK: true})
+	case "clipboard":
+		var a clipArgs
+		json.Unmarshal(h.Data, &a)
+		text, err := clipboard(a)
+		if err != nil {
+			reply(ctrlResp{Err: err.Error()})
+			return
+		}
+		reply(ctrlResp{OK: true, Out: text})
 	case "screen":
 		reply(ctrlResp{OK: true})
 		serveScreen(c, r, h.From)

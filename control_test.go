@@ -146,3 +146,15 @@ func TestControlExec(t *testing.T) {
 		t.Fatalf("disabled remote control still ran: %+v", r)
 	}
 }
+
+func TestMouseInputRejects(t *testing.T) {
+	for _, a := range []inputArgs{
+		{Mouse: "wiggle"},
+		{Mouse: "click", Button: "fourth"},
+		{Mouse: "click", X: 1.5},
+	} {
+		if err := mouseInput(a); err == nil {
+			t.Errorf("%+v accepted", a)
+		}
+	}
+}
