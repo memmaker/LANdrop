@@ -185,6 +185,16 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 		var a putArgs
 		json.Unmarshal(h.Data, &a)
 		recvFile(r, reply, a)
+	case "update":
+		var a putArgs
+		json.Unmarshal(h.Data, &a)
+		reply(ctrlResp{OK: true}) // ready; sender starts streaming
+		if err := installUpdate(r, a.Size); err != nil {
+			reply(ctrlResp{Err: err.Error()})
+			return
+		}
+		reply(ctrlResp{OK: true, N: a.Size})
+		restartSoon()
 	case "get":
 		var a getArgs
 		json.Unmarshal(h.Data, &a)
@@ -320,9 +330,9 @@ func request(p *peer, typ, op string, data any) (ctrlResp, error) {
 	return r, nil
 }
 
-// putFile streams a local file to p, which writes it at remote. Used by the
-// put_file MCP tool on the gateway.
-func putFile(p *peer, local, remote string) (ctrlResp, error) {
+// putFile streams a local file to p with control op "put" (written at remote)
+// or "update" (installed as p's new LANdrop binary).
+func putFile(p *peer, op, local, remote string) (ctrlResp, error) {
 	f, err := os.Open(local)
 	if err != nil {
 		return ctrlResp{}, err
@@ -338,7 +348,7 @@ func putFile(p *peer, local, remote string) (ctrlResp, error) {
 	}
 	defer c.Close()
 	raw, _ := json.Marshal(putArgs{Path: remote, Size: st.Size()})
-	h := header{Type: "control", From: myName(), Op: "put", Pass: remotePass(), Data: raw}
+	h := header{Type: "control", From: myName(), Op: op, Pass: remotePass(), Data: raw}
 	if err := json.NewEncoder(c).Encode(h); err != nil {
 		return ctrlResp{}, err
 	}

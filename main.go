@@ -75,7 +75,7 @@ type header struct {
 
 	// request fields (Type == "control" or "hotspot")
 	Op   string          `json:"op,omitempty"`   // e.g. "exec", "launch"; hotspot: see hotspot.go
-	Pass string          `json:"pass,omitempty"` // shared passphrase, compared on the receiver
+	Pass string          `json:"pass,omitempty"` // shared passphrase, compared on the receiver; also on files, for self-update
 	Data json.RawMessage `json:"data,omitempty"` // op-specific payload
 }
 
@@ -92,8 +92,9 @@ var (
 	self      beacon
 	mu        sync.Mutex
 	peers     = map[string]*peer{}
-	log       = widget.NewLabel("")
-	logScroll = container.NewVScroll(log)
+	logBox    = container.NewVBox() // runs of plain lines in one selectable label, file lines as link rows
+	logTail   *widget.Label         // label taking plain lines; nil after a file row
+	logScroll = container.NewVScroll(logBox)
 	peerList  *widget.List
 	selected  = -1
 	transfers = container.NewVBox()
@@ -179,8 +180,6 @@ func main() {
 			fyne.Do(func() { showTitle(w) })
 		}
 	}()
-	log.Wrapping = fyne.TextWrapWord
-	log.Selectable = true
 
 	peerList = widget.NewList(
 		func() int { mu.Lock(); defer mu.Unlock(); return len(peers) },
@@ -315,6 +314,7 @@ func main() {
 	remote.SetChecked(remoteOn)
 	setBanner(remoteOn)
 	go startMCP() // serves the agent on 127.0.0.1 only
+	go removeOldBinary()
 
 	ctrlBar := container.NewVBox(container.NewBorder(nil, nil, remote, nil, pw), banner)
 	split := container.NewHSplit(peerList,
@@ -381,7 +381,7 @@ func sendPath(p *peer, path, name, xfer string) {
 	st, _ := f.Stat()
 	appendLog(fmt.Sprintf("sending %s (%s) -> %s", name, humanBytes(float64(st.Size())), p.Name))
 	t := time.Now()
-	if err := sendFileRetry(p, header{Type: "file", From: myName(), Name: name, Size: st.Size(), Xfer: xfer}, f); err != nil {
+	if err := sendFileRetry(p, header{Type: "file", From: myName(), Name: name, Size: st.Size(), Xfer: xfer, Pass: remotePass()}, f); err != nil {
 		appendLog("error: " + err.Error())
 		return
 	}
@@ -429,9 +429,62 @@ func appendLog(s string) {
 		return // no GUI (tests)
 	}
 	fyne.Do(func() {
-		log.SetText(log.Text + line + "\n")
+		if logTail == nil {
+			logTail = widget.NewLabel(line)
+			logTail.Wrapping = fyne.TextWrapWord
+			logTail.Selectable = true
+			logBox.Add(logTail)
+		} else {
+			logTail.SetText(logTail.Text + "\n" + line)
+		}
 		logScroll.ScrollToBottom()
 	})
+}
+
+// appendFileLog logs prefix+path+suffix with path as a link to a Show/Open menu.
+func appendFileLog(prefix, path, suffix string) {
+	line := time.Now().Format("15:04:05 ") + prefix
+	logMu.Lock()
+	logLines = append(logLines, line+path+suffix)
+	if len(logLines) > logKeep {
+		logLines = logLines[len(logLines)-logKeep:]
+	}
+	logMu.Unlock()
+	if !gui {
+		return
+	}
+	fyne.Do(func() {
+		logBox.Add(container.NewHBox(widget.NewLabel(line), newFileLink(path), widget.NewLabel(suffix)))
+		logTail = nil
+		logScroll.ScrollToBottom()
+	})
+}
+
+// fileLink is a received file in the log; a click offers Show and Open.
+type fileLink struct {
+	widget.Hyperlink
+	path string
+}
+
+func newFileLink(path string) *fileLink {
+	l := &fileLink{path: path}
+	l.Text = path
+	l.ExtendBaseWidget(l)
+	return l
+}
+
+func (l *fileLink) Tapped(e *fyne.PointEvent) {
+	run := func(what string, f func() error) {
+		if err := f(); err != nil {
+			appendLog(what + " " + l.path + ": " + err.Error())
+		}
+	}
+	menu := fyne.NewMenu("",
+		fyne.NewMenuItem("Show", func() { run("show", func() error { return revealFile(l.path) }) }),
+		fyne.NewMenuItem("Open", func() {
+			run("open", func() error { return openFile(l.path) })
+		}))
+	widget.ShowPopUpMenuAtPosition(menu, fyne.CurrentApp().Driver().CanvasForObject(l), e.AbsolutePosition)
 }
 
 // lastLog returns the newest n log lines, oldest first; n <= 0 means all kept.
@@ -980,6 +1033,18 @@ func handle(c net.Conn) {
 			appendLog("error: " + err.Error())
 			return
 		}
-		appendLog(fmt.Sprintf("saved %s in %s (%s/s)", path, time.Since(t).Round(time.Millisecond), humanBytes(float64(h.Size-offset)/time.Since(t).Seconds())))
+		appendFileLog("saved ", path, fmt.Sprintf(" in %s (%s/s)", time.Since(t).Round(time.Millisecond), humanBytes(float64(h.Size-offset)/time.Since(t).Seconds())))
+		if isUpdateFile(h.Name) {
+			if !passOK(h.Pass) {
+				appendLog("not installing " + path + " as an update: needs remote control on and the sender's passphrase")
+				return
+			}
+			appendLog("remote update from " + h.From)
+			if err := installUpdateFile(path); err != nil {
+				appendLog("update failed: " + err.Error())
+				return
+			}
+			restartSoon()
+		}
 	}
 }

@@ -49,6 +49,25 @@ them): **Screen Recording** for `screenshot`, **Accessibility** for
 `send_input`. Both are requested the first time they are used, under System
 Settings › Privacy & Security.
 
+## Self-update
+
+Upgrade any LANdrop in place, no hands on the far machine:
+
+- **MCP:** `update_peer` with the new binary (`landrop.exe` for Windows, the
+  `landrop` executable from `LANdrop.app/Contents/MacOS` for macOS).
+- **Drop:** send a file named `landrop.exe` (Windows peer) or `landrop` (Mac
+  peer) like any other file.
+
+Either way the peer needs **Allow Remote Control** on and the same
+passphrase; otherwise a dropped binary is just saved in Downloads. The peer
+checks the file is an executable for its OS, swaps it in (keeping the old one
+as `.old` until the new one starts), and restarts. It reappears in the peer
+list within seconds. On macOS an unsigned rebuild loses Screen Recording and
+Accessibility, which then need granting again.
+
+Received files in the log are links: click one to **Show** it in
+Finder/Explorer or **Open** it.
+
 ## Screen sharing
 
 Select a peer and press **Screen…** to see its primary display in a new window

@@ -46,7 +46,7 @@ func TestControlFiles(t *testing.T) {
 	}
 
 	pushed := filepath.Join(dir, "pushed.bin")
-	if r, err := putFile(p, src, pushed); err != nil || !r.OK {
+	if r, err := putFile(p, "put", src, pushed); err != nil || !r.OK {
 		t.Fatalf("put: %+v err=%v", r, err)
 	}
 	if got, _ := os.ReadFile(pushed); !bytes.Equal(got, data) {

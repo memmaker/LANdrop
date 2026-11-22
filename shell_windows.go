@@ -15,3 +15,17 @@ func shellCommand(ctx context.Context, line string) *exec.Cmd {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd /s /c "` + line + `"`, HideWindow: true}
 	return cmd
 }
+
+// revealFile shows path selected in Explorer. Explorer parses its own command
+// line, so the quoting is spelled out. Its exit code is 1 even on success.
+func revealFile(path string) error {
+	cmd := exec.Command("explorer")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `explorer /select,"` + path + `"`}
+	return cmd.Start()
+}
+
+// openFile opens path with its default application, as a double click would.
+func openFile(path string) error {
+	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", path)
+	return cmd.Start()
+}

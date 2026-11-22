@@ -50,6 +50,11 @@ type inputIn struct {
 	Key  string `json:"key,omitempty" jsonschema:"one key or chord, e.g. enter, tab, cmd+c, ctrl+shift+t"`
 }
 
+type updateIn struct {
+	Peer  string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	Local string `json:"local" jsonschema:"path on this (gateway) machine of the new LANdrop binary for the peer's OS"`
+}
+
 type putIn struct {
 	Peer   string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
 	Local  string `json:"local" jsonschema:"source file path on this (gateway) machine"`
@@ -254,7 +259,18 @@ func startMCP() {
 			if err != nil {
 				return nil, ctrlResp{}, err
 			}
-			r, err := putFile(p, in.Local, in.Remote)
+			r, err := putFile(p, "put", in.Local, in.Remote)
+			return nil, r, err
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "update_peer",
+		Description: "Replace a peer's LANdrop with the given binary and restart it in place (landrop.exe for a Windows peer, the landrop executable from LANdrop.app/Contents/MacOS for a Mac). The peer reappears in list_peers with a new id after a few seconds. Needs remote control and the passphrase on the peer."},
+		func(_ context.Context, _ *mcp.CallToolRequest, in updateIn) (*mcp.CallToolResult, ctrlResp, error) {
+			p, err := findPeer(in.Peer)
+			if err != nil {
+				return nil, ctrlResp{}, err
+			}
+			r, err := putFile(p, "update", in.Local, "")
 			return nil, r, err
 		})
 
