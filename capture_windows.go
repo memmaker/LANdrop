@@ -221,7 +221,9 @@ func newCapturer() (*capturer, error) {
 	if hr := C.ldDupOpen(cp.d); hr < 0 {
 		appendLog(fmt.Sprintf("screen sharing: Desktop Duplication unavailable (HRESULT 0x%08X), using GDI capture", uint32(hr)))
 		cp.dropDup()
+		return cp, nil
 	}
+	appendLog(fmt.Sprintf("screen sharing: Desktop Duplication %dx%d", cp.d.w, cp.d.h))
 	return cp, nil
 }
 
@@ -245,6 +247,9 @@ func (cp *capturer) next(wait time.Duration) (*image.RGBA, []image.Rectangle, bo
 	var pitch C.UINT
 	switch C.ldDupNext(cp.d, C.UINT(wait/time.Millisecond), &pix, &pitch) {
 	case C.LD_NONE:
+		if cp.frame == nil {
+			return cp.seed() // a static screen delivers no first frame
+		}
 		return nil, nil, false, nil
 	case C.LD_LOST:
 		C.ldDupClose(cp.d)
@@ -276,6 +281,18 @@ func (cp *capturer) next(wait time.Duration) (*image.RGBA, []image.Rectangle, bo
 		copyBGRA(cp.frame, src, p, d)
 	}
 	return cp.frame, dirty, true, nil
+}
+
+// seed grabs the whole primary display once with GDI. Desktop Duplication
+// reports changes only, so without this a screen that stays still would never
+// reach the viewer.
+func (cp *capturer) seed() (*image.RGBA, []image.Rectangle, bool, error) {
+	img, err := screenshot.CaptureRect(image.Rect(0, 0, int(cp.d.w), int(cp.d.h)))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	cp.frame = img
+	return img, nil, true, nil
 }
 
 func (cp *capturer) nextGDI() (*image.RGBA, []image.Rectangle, bool, error) {
