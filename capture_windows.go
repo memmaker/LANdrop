@@ -271,11 +271,24 @@ type capturer struct {
 	frame    *image.RGBA
 	lastGrab time.Time // GDI pacing
 	hdr      *hdrToSDR // for an HDR display's float frames
+	// blocked: Desktop Duplication is closed because the secure desktop (UAC
+	// or Windows Security prompt, lock screen, Ctrl+Alt+Del) has the input.
+	// No user process can capture it, GDI included, so the session waits it
+	// out, retrying at retryAt, instead of ending.
+	blocked bool
+	retryAt time.Time
 }
+
+// eAccessDenied is what DuplicateOutput returns while the secure desktop is up.
+const eAccessDenied = C.HRESULT(-0x7FF8FFFB) // 0x80070005
+const secureRetry = time.Second
 
 func newCapturer() (*capturer, error) {
 	cp := &capturer{d: (*C.ldDup)(C.calloc(1, C.sizeof_ldDup))}
-	if hr := C.ldDupOpen(cp.d); hr < 0 {
+	if hr := C.ldDupOpen(cp.d); hr == eAccessDenied {
+		cp.block(hr)
+		return cp, nil
+	} else if hr < 0 {
 		appendLog(fmt.Sprintf("screen sharing: Desktop Duplication unavailable (HRESULT 0x%08X), using GDI capture", uint32(hr)))
 		cp.dropDup()
 		return cp, nil
@@ -294,11 +307,37 @@ func (cp *capturer) dropDup() {
 
 func (cp *capturer) close() { cp.dropDup() }
 
+func (cp *capturer) block(hr C.HRESULT) {
+	appendLog(fmt.Sprintf("screen sharing: secure desktop has the input (HRESULT 0x%08X), waiting for it to close", uint32(hr)))
+	cp.blocked = true
+	cp.retryAt = time.Now().Add(secureRetry)
+}
+
+// unblock retries Desktop Duplication; the viewer keeps its last frame meanwhile.
+func (cp *capturer) unblock(wait time.Duration) bool {
+	if d := time.Until(cp.retryAt); d > 0 {
+		time.Sleep(min(d, wait))
+		return false
+	}
+	cp.retryAt = time.Now().Add(secureRetry)
+	if C.ldDupOpen(cp.d) < 0 {
+		C.ldDupClose(cp.d)
+		return false
+	}
+	appendLog("screen sharing: secure desktop closed, capturing again")
+	cp.blocked = false
+	cp.frame = nil // the viewer gets a full frame
+	return true
+}
+
 // next waits up to wait for a screen change. The returned frame stays valid
 // until the next call; dirty == nil means the whole frame changed.
 func (cp *capturer) next(wait time.Duration) (*image.RGBA, []image.Rectangle, bool, error) {
 	if cp.d == nil {
 		return cp.nextGDI()
+	}
+	if cp.blocked && !cp.unblock(wait) {
+		return nil, nil, false, nil
 	}
 	var pix unsafe.Pointer
 	var pitch C.UINT
@@ -312,8 +351,8 @@ func (cp *capturer) next(wait time.Duration) (*image.RGBA, []image.Rectangle, bo
 		appendLog(fmt.Sprintf("screen sharing: Desktop Duplication access lost (HRESULT 0x%08X), reopening", uint32(cp.d.hr)))
 		C.ldDupClose(cp.d)
 		if hr := C.ldDupOpen(cp.d); hr < 0 {
-			appendLog(fmt.Sprintf("screen sharing: Desktop Duplication lost (HRESULT 0x%08X), using GDI capture", uint32(hr)))
-			cp.dropDup()
+			C.ldDupClose(cp.d)
+			cp.block(hr) // GDI can't see the secure desktop either: wait, don't fall back
 		}
 		cp.frame = nil // the viewer gets a full frame after the switch
 		return nil, nil, false, nil
