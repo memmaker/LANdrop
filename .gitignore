@@ -2,3 +2,4 @@
 *.app
 *.exe
 .DS_Store
+/dist/landrop
