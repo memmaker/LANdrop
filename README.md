@@ -86,6 +86,20 @@ the Windows key, not Ctrl. macOS peers need **Screen Recording** and
 **Accessibility**. A live check of the capture on this machine:
 `LANDROP_LIVE_CAPTURE=1 go test -run Live .`
 
+Keys travel as physical scancodes, so the host's keyboard layout decides the
+character. The text clipboard is shared both ways while a session is open. A
+Windows host with HDR on is captured in float and tone-mapped to SDR at the
+display's "SDR content brightness"; without HDR the capture is unchanged.
+On Windows, injected input may need LANdrop running elevated (logon task with
+highest privileges).
+
+## Delta copy
+
+Every transfer (drops, `put_file`, `get_file`) is a delta copy: the receiver
+hashes the 1 MiB blocks it already has, the sender sends only blocks that
+differ, and the file is patched in place. An interrupted transfer resumes the
+same way, and re-copying an unchanged file sends nothing.
+
 ## Hotspot mode
 
 The **Hotspot** button moves every LANdrop machine off the Wi-Fi router onto a
