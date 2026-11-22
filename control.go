@@ -172,7 +172,7 @@ type ctrlResp struct {
 	// For list: whether the path exists, is a folder, and the tree below it.
 	Exists  bool        `json:"exists,omitempty"`
 	IsDir   bool        `json:"is_dir,omitempty"`
-	Entries []treeEntry `json:"entries,omitempty"`
+	Entries []scanEntry `json:"entries,omitempty"`
 	// Delta: this side speaks delta copy for the put/get in progress; Sums are
 	// its block sums for a put.
 	Delta bool     `json:"delta,omitempty"`
@@ -333,19 +333,19 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 		var a getArgs
 		json.Unmarshal(h.Data, &a)
 		sendFile(c, reply, a)
-	case "list":
-		var a listArgs
+	case "scan":
+		var a scanArgs
 		json.Unmarshal(h.Data, &a)
-		exists, isDir, entries, err := listTree(a.Path)
+		exists, isDir, entries, err := scanTree(a.Path)
 		if err != nil {
 			reply(ctrlResp{Err: err.Error()})
 			return
 		}
 		reply(ctrlResp{OK: true, Exists: exists, IsDir: isDir, Entries: entries})
-	case "tree":
-		var a treeArgs
+	case "prepare":
+		var a prepareArgs
 		json.Unmarshal(h.Data, &a)
-		if err := editTree(a); err != nil {
+		if err := prepareTree(a); err != nil {
 			reply(ctrlResp{Err: err.Error()})
 			return
 		}

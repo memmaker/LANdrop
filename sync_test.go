@@ -8,8 +8,8 @@ import (
 )
 
 func TestSyncPlan(t *testing.T) {
-	src := []treeEntry{{Path: "a", Dir: true}, {Path: "a/f", Size: 1}, {Path: "x"}}
-	dst := []treeEntry{{Path: "a", Dir: true}, {Path: "a/old"}, {Path: "x", Dir: true}, {Path: "x/y"}, {Path: "gone", Dir: true}, {Path: "gone/z"}}
+	src := []scanEntry{{Path: "a", Dir: true}, {Path: "a/f", Size: 1}, {Path: "x"}}
+	dst := []scanEntry{{Path: "a", Dir: true}, {Path: "a/old"}, {Path: "x", Dir: true}, {Path: "x/y"}, {Path: "gone", Dir: true}, {Path: "gone/z"}}
 	if _, _, _, err := syncPlan(src, dst, syncAdditive); err == nil {
 		t.Fatal("additive accepted a file/folder conflict")
 	}
@@ -29,12 +29,12 @@ func TestSyncPlan(t *testing.T) {
 	}
 }
 
-func TestEditTreeStaysInside(t *testing.T) {
+func TestPrepareTreeStaysInside(t *testing.T) {
 	root := t.TempDir()
-	if err := editTree(treeArgs{Root: root, Remove: []string{"../x"}}); err == nil {
+	if err := prepareTree(prepareArgs{Root: root, Remove: []string{"../x"}}); err == nil {
 		t.Fatal("removed outside root")
 	}
-	if err := editTree(treeArgs{Root: filepath.Join(root, "r"), Mkdir: []string{"a/b"}}); err != nil {
+	if err := prepareTree(prepareArgs{Root: filepath.Join(root, "r"), Mkdir: []string{"a/b"}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "r", "a", "b")); err != nil {

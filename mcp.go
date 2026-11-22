@@ -305,8 +305,8 @@ func startMCP() {
 			return nil, ctrlResp{OK: true}, nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "put_file",
-		Description: "Copy a file or a whole folder from this machine to a peer at an explicit destination path. Delta copy: only 1 MiB blocks that differ from what is already there are sent, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything on the peer, mode mirror makes the peer folder an exact copy. Reply: n = bytes of the source, sent = bytes that crossed the network, files = files checked, removed = entries deleted (mirror). Symlinks are skipped."},
+	mcp.AddTool(s, &mcp.Tool{Name: "push",
+		Description: "Copy a file or a whole folder from this machine to a peer at an explicit destination path. Delta copy: only 1 MiB blocks that differ from what is already there are sent, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything on the peer, mode mirror makes the peer folder an exact copy. Every file is compared by SHA-256 per block, never by size or time. Reply: n = bytes of the source, sent = bytes that crossed the network, files = files checked, removed = entries deleted (mirror). Symlinks are skipped."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in putIn) (*mcp.CallToolResult, ctrlResp, error) {
 			p, err := findPeer(in.Peer)
 			if err != nil {
@@ -331,14 +331,14 @@ func startMCP() {
 			return nil, r, err
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "get_file",
-		Description: "Copy a file or a whole folder from a peer to an explicit destination path on this machine. Delta copy: only blocks that differ from the local copy are fetched, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything here, mode mirror makes the local folder an exact copy. Reply: n = bytes of the source, sent = bytes that crossed the network, files = files checked, removed = entries deleted (mirror). Symlinks are skipped."},
+	mcp.AddTool(s, &mcp.Tool{Name: "pull",
+		Description: "Copy a file or a whole folder from a peer to an explicit destination path on this machine. Delta copy: only blocks that differ from the local copy are fetched, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything here, mode mirror makes the local folder an exact copy. Every file is compared by SHA-256 per block, never by size or time. Reply: n = bytes of the source, sent = bytes that crossed the network, files = files checked, removed = entries deleted (mirror). Symlinks are skipped."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in getIn) (*mcp.CallToolResult, ctrlResp, error) {
 			p, err := findPeer(in.Peer)
 			if err != nil {
 				return nil, ctrlResp{}, err
 			}
-			l, err := callControl(p, "list", listArgs{Path: in.Remote})
+			l, err := callControl(p, "scan", scanArgs{Path: in.Remote})
 			if err == nil && l.OK && l.IsDir {
 				r, err := pullDir(p, in.Remote, in.Local, cmp.Or(in.Mode, syncAdditive), l.Entries)
 				return nil, r, err

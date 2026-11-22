@@ -1,4 +1,4 @@
-// Delta copy, used by every file transfer (drops, put_file, get_file): the
+// Delta copy, used by every file transfer (drops, push, pull): the
 // receiver hashes the blocks it already has, the sender sends only the blocks
 // that differ, and the receiver writes them in place. Resuming a partial file
 // is the same operation: its complete blocks match and are skipped.

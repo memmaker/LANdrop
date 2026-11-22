@@ -1,4 +1,4 @@
-// Folder sync: put_file/get_file on a directory. Every regular file is a delta
+// Folder sync: push/pull on a directory. Every regular file is a delta
 // copy (delta.go), so unchanged files cost only their block hashes on the wire
 // and changed ones only their differing blocks, patched in place.
 //
@@ -26,27 +26,29 @@ const (
 	syncMirror   syncMode = "mirror"
 )
 
-// treeEntry is one file or directory below a sync root; Path is relative,
+// scanEntry is one file or directory below a sync root; Path is relative,
 // slash-separated.
-type treeEntry struct {
+type scanEntry struct {
 	Path string `json:"p"`
 	Dir  bool   `json:"d,omitempty"`
 	Size int64  `json:"s,omitempty"`
 }
 
-type listArgs struct {
+type scanArgs struct {
 	Path string `json:"path"`
 }
 
-// treeArgs edits a tree: first removes, then creates directories (root too).
-type treeArgs struct {
+// prepareArgs readies a destination folder: first removes, then creates directories (root too).
+type prepareArgs struct {
 	Root   string   `json:"root"`
 	Remove []string `json:"remove,omitempty"`
 	Mkdir  []string `json:"mkdir,omitempty"`
 }
 
-// listTree lists root. A missing root is not an error: exists is false.
-func listTree(root string) (exists, isDir bool, entries []treeEntry, err error) {
+// scanTree lists every file and folder below root. Sizes only feed the byte
+// count; files are compared by block hash when copied. A missing root is not
+// an error: exists is false.
+func scanTree(root string) (exists, isDir bool, entries []scanEntry, err error) {
 	root = expandHome(root)
 	st, err := os.Stat(root)
 	if os.IsNotExist(err) {
@@ -66,7 +68,7 @@ func listTree(root string) (exists, isDir bool, entries []treeEntry, err error) 
 		if err != nil {
 			return err
 		}
-		e := treeEntry{Path: filepath.ToSlash(rel), Dir: d.IsDir()}
+		e := scanEntry{Path: filepath.ToSlash(rel), Dir: d.IsDir()}
 		if !e.Dir {
 			info, err := d.Info()
 			if err != nil {
@@ -80,8 +82,8 @@ func listTree(root string) (exists, isDir bool, entries []treeEntry, err error) 
 	return true, true, entries, err
 }
 
-// editTree applies a treeArgs below its root. Paths must stay inside it.
-func editTree(a treeArgs) error {
+// prepareTree applies a prepareArgs below its root. Paths must stay inside it.
+func prepareTree(a prepareArgs) error {
 	root := expandHome(a.Root)
 	if root == "" {
 		return fmt.Errorf("empty root")
@@ -119,15 +121,15 @@ func editTree(a treeArgs) error {
 
 // syncPlan works out how to turn dst into src: what to remove (mirror only),
 // which directories to create, and the files to delta-copy (all of src's).
-func syncPlan(src, dst []treeEntry, mode syncMode) (remove, mkdir []string, files []treeEntry, err error) {
+func syncPlan(src, dst []scanEntry, mode syncMode) (remove, mkdir []string, files []scanEntry, err error) {
 	if mode != syncAdditive && mode != syncMirror {
 		return nil, nil, nil, fmt.Errorf("unknown sync mode %q (additive, mirror)", mode)
 	}
-	srcBy := map[string]treeEntry{}
+	srcBy := map[string]scanEntry{}
 	for _, e := range src {
 		srcBy[e.Path] = e
 	}
-	dstBy := map[string]treeEntry{}
+	dstBy := map[string]scanEntry{}
 	for _, e := range dst {
 		dstBy[e.Path] = e
 	}
@@ -174,11 +176,11 @@ func removedAncestor(p string, gone map[string]bool) bool {
 
 // pushDir syncs the local folder into remote on p.
 func pushDir(p *peer, local, remote string, mode syncMode) (ctrlResp, error) {
-	_, isDir, src, err := listTree(local)
+	_, isDir, src, err := scanTree(local)
 	if err != nil || !isDir {
 		return ctrlResp{}, fmt.Errorf("%s is not a folder: %v", local, err)
 	}
-	r, err := callControl(p, "list", listArgs{Path: remote})
+	r, err := callControl(p, "scan", scanArgs{Path: remote})
 	if err != nil || !r.OK {
 		return r, err
 	}
@@ -189,7 +191,7 @@ func pushDir(p *peer, local, remote string, mode syncMode) (ctrlResp, error) {
 	if err != nil {
 		return ctrlResp{}, err
 	}
-	if t, err := callControl(p, "tree", treeArgs{Root: remote, Remove: remove, Mkdir: mkdir}); err != nil || !t.OK {
+	if t, err := callControl(p, "prepare", prepareArgs{Root: remote, Remove: remove, Mkdir: mkdir}); err != nil || !t.OK {
 		return t, err
 	}
 	out := ctrlResp{OK: true, Removed: len(remove)}
@@ -209,8 +211,8 @@ func pushDir(p *peer, local, remote string, mode syncMode) (ctrlResp, error) {
 }
 
 // pullDir syncs remote on p into the local folder.
-func pullDir(p *peer, remote, local string, mode syncMode, src []treeEntry) (ctrlResp, error) {
-	exists, isDir, dst, err := listTree(local)
+func pullDir(p *peer, remote, local string, mode syncMode, src []scanEntry) (ctrlResp, error) {
+	exists, isDir, dst, err := scanTree(local)
 	if err != nil {
 		return ctrlResp{}, err
 	}
@@ -221,7 +223,7 @@ func pullDir(p *peer, remote, local string, mode syncMode, src []treeEntry) (ctr
 	if err != nil {
 		return ctrlResp{}, err
 	}
-	if err := editTree(treeArgs{Root: local, Remove: remove, Mkdir: mkdir}); err != nil {
+	if err := prepareTree(prepareArgs{Root: local, Remove: remove, Mkdir: mkdir}); err != nil {
 		return ctrlResp{}, err
 	}
 	out := ctrlResp{OK: true, Removed: len(remove)}
