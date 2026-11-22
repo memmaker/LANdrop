@@ -5,6 +5,7 @@ package main
 
 import (
 	"os"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
@@ -46,6 +47,7 @@ type jobInfo struct {
 
 type status struct {
 	Name          string         `json:"name"`
+	Build         string         `json:"build"` // git commit and time of this binary, see buildID
 	RemoteControl bool           `json:"remote_control"`
 	WifiMode      wifiMode       `json:"wifi_mode"`
 	Transfers     []transferInfo `json:"transfers"`
@@ -75,7 +77,7 @@ func setWaiting(f *os.File, info *transferInfo) {
 }
 
 func snapshot() status {
-	s := status{Name: myName(), RemoteControl: remoteAllowed(), WifiMode: currentMode(), Transfers: []transferInfo{}, ExecJobs: []jobInfo{}}
+	s := status{Name: myName(), Build: buildID(), RemoteControl: remoteAllowed(), WifiMode: currentMode(), Transfers: []transferInfo{}, ExecJobs: []jobInfo{}}
 	xferMu.Lock()
 	for p := range xfers {
 		s.Transfers = append(s.Transfers, transferInfo{Name: p.name, Dir: p.dir, State: xferRunning, Peer: p.peer, Done: p.n.Load(), Size: p.of, Started: p.start})
@@ -92,4 +94,27 @@ func snapshot() status {
 	sort.Slice(s.Transfers, func(i, j int) bool { return s.Transfers[i].Started.Before(s.Transfers[j].Started) })
 	sort.Slice(s.ExecJobs, func(i, j int) bool { return s.ExecJobs[i].Started.Before(s.ExecJobs[j].Started) })
 	return s
+}
+
+// buildID identifies the running binary by the git commit Go stamped into it
+// at build time: "<commit> <commit time>", plus " dirty" when the tree had
+// uncommitted changes. Works for every build path (go build, fyne package, CI).
+func buildID() string {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	vcs := map[string]string{}
+	for _, s := range bi.Settings {
+		vcs[s.Key] = s.Value
+	}
+	rev := vcs["vcs.revision"]
+	if rev == "" {
+		return "unknown (built outside git)"
+	}
+	id := rev[:min(12, len(rev))] + " " + vcs["vcs.time"]
+	if vcs["vcs.modified"] == "true" {
+		id += " dirty"
+	}
+	return id
 }

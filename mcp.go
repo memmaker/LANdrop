@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -95,6 +96,9 @@ type listOut struct {
 }
 
 // startMCP runs the MCP HTTP server (localhost only).
+// mcpBindTries is how many seconds startMCP waits for the port to free up.
+const mcpBindTries = 30
+
 func startMCP() {
 	s := mcp.NewServer(&mcp.Implementation{Name: "landrop", Version: "0.1.0"}, nil)
 
@@ -286,8 +290,22 @@ func startMCP() {
 		})
 
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	// After a self-update the previous instance may still hold the port for a
+	// moment, so keep trying before giving up.
+	var ln net.Listener
+	var err error
+	for range mcpBindTries {
+		if ln, err = net.Listen("tcp", mcpAddr); err == nil {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if err != nil {
+		appendLog("MCP server error: " + err.Error())
+		return
+	}
 	appendLog("MCP server on http://" + mcpAddr + " (localhost only)")
-	if err := http.ListenAndServe(mcpAddr, handler); err != nil {
+	if err := http.Serve(ln, handler); err != nil {
 		appendLog("MCP server error: " + err.Error())
 	}
 }
