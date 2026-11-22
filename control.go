@@ -149,6 +149,20 @@ type updateArgs struct {
 	Size int64 `json:"size"`
 }
 
+// writeReply sends a reply (a control response or a file offer) as one bare
+// JSON value, without json.Encoder's trailing newline: a binary stream often
+// follows a reply, and the reader's json.Decoder would leave a newline in
+// front of it. Requests (headers) are newline-terminated lines instead,
+// because handle reads them with ReadBytes('\n'). Every reply goes through here.
+func writeReply(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(b)
+	return err
+}
+
 // ctrlResp is the reply to any control request.
 type ctrlResp struct {
 	OK   bool   `json:"ok"`
@@ -180,8 +194,9 @@ func handleDisk(c net.Conn) {
 	if err != nil {
 		resp.Err = err.Error()
 	}
-	b, _ := json.Marshal(resp)
-	c.Write(b)
+	if err := writeReply(c, resp); err != nil {
+		appendLog("disk reply: " + err.Error())
+	}
 }
 
 // peerFree asks p how many bytes are left where its received files land.
@@ -239,7 +254,11 @@ func killAll() int {
 // one ctrlResp back on c (newline-free, so a following byte stream is clean).
 // r is the buffered reader over c, already positioned past the header line.
 func handleControl(c net.Conn, r *bufio.Reader, h header) {
-	reply := func(resp ctrlResp) { b, _ := json.Marshal(resp); c.Write(b) }
+	reply := func(resp ctrlResp) {
+		if err := writeReply(c, resp); err != nil {
+			appendLog("reply to " + h.From + ": " + err.Error())
+		}
+	}
 	if !remoteAllowed() {
 		reply(ctrlResp{Err: "remote control is disabled on this machine"})
 		return

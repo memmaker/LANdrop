@@ -220,7 +220,11 @@ func askHotspot(p *peer, op string, data any) error {
 // handleHotspot serves one hotspot request. It replies before acting on
 // anything that changes this machine's network, since that kills the connection.
 func handleHotspot(c net.Conn, h header) {
-	reply := func(resp ctrlResp) { b, _ := json.Marshal(resp); c.Write(b) }
+	reply := func(resp ctrlResp) {
+		if err := writeReply(c, resp); err != nil {
+			appendLog("reply to " + h.From + ": " + err.Error())
+		}
+	}
 	if remotePass() == "" || h.Pass != remotePass() {
 		appendLog("rejected hotspot " + h.Op + " from " + h.From + " (bad passphrase)")
 		reply(ctrlResp{Err: "bad passphrase"})

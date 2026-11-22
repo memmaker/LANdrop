@@ -1165,7 +1165,7 @@ func handle(c net.Conn) {
 			f.Truncate(have)
 			f.Seek(have, io.SeekStart)
 		}
-		if json.NewEncoder(c).Encode(offer) != nil {
+		if writeReply(c, offer) != nil {
 			f.Close()
 			return
 		}
