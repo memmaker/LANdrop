@@ -126,13 +126,18 @@ var ctrlStatus = widget.NewLabel("")
 // fixed slot and is cut off with an ellipsis when it does not fit.
 const (
 	sampleTransferName = "→ a-fairly-long-file-name.ext"
-	sampleTransferStat = "999.9 MB/s  ETA 99h59m59s"
+	sampleTransferStat = "999.9 MB of 999.9 MB  999.9 MB/s  ETA 99h59m59s"
 )
 
 // fixedLabel puts l in a slot as wide as sample, whatever text l shows later.
 func fixedLabel(l *widget.Label, sample string) fyne.CanvasObject {
 	l.Truncation = fyne.TextTruncateEllipsis
 	return container.NewGridWrap(widget.NewLabel(sample).MinSize(), l)
+}
+
+// fixedWidth gives o the size of a label showing sample.
+func fixedWidth(o fyne.CanvasObject, sample string) fyne.CanvasObject {
+	return container.NewGridWrap(widget.NewLabel(sample).MinSize(), o)
 }
 
 func setControlled(s string) {
@@ -463,21 +468,21 @@ func appendFileLog(prefix, path, suffix string) {
 		return
 	}
 	fyne.Do(func() {
-		logBox.Add(container.NewHBox(widget.NewLabel(line), newFileLink(path), widget.NewLabel(suffix)))
+		logBox.Add(container.NewHBox(widget.NewLabel(line), newFileLink(path, path), widget.NewLabel(suffix)))
 		logTail = nil
 		logScroll.ScrollToBottom()
 	})
 }
 
-// fileLink is a received file in the log; a click offers Show and Open.
+// fileLink is a file or folder shown as text; a click offers Show and Open.
 type fileLink struct {
 	widget.Hyperlink
 	path string
 }
 
-func newFileLink(path string) *fileLink {
+func newFileLink(path, text string) *fileLink {
 	l := &fileLink{path: path}
-	l.Text = path
+	l.Text = text
 	l.ExtendBaseWidget(l)
 	return l
 }
@@ -765,6 +770,7 @@ type progress struct {
 	w     io.Writer
 	dir   direction
 	name  string
+	path  string       // the local file or folder, for the row's Show/Open link
 	peer  string       // display name of the other side
 	n     atomic.Int64 // bytes done; read by status while the transfer writes
 	of    int64
@@ -781,8 +787,10 @@ type progress struct {
 	from      int64 // bytes already present when this transfer started
 }
 
-func newProgress(w io.Writer, c net.Conn, dir direction, name, peer string, n, of int64) *progress {
-	p := &progress{w: w, conn: c, dir: dir, name: name, peer: peer, of: of, from: n, start: time.Now()}
+// newProgress starts a transfer row: name is what it shows, path the local
+// file or folder its link opens.
+func newProgress(w io.Writer, c net.Conn, dir direction, name, path, peer string, n, of int64) *progress {
+	p := &progress{w: w, conn: c, dir: dir, name: name, path: path, peer: peer, of: of, from: n, start: time.Now()}
 	p.n.Store(n)
 	p.moved.Store(time.Now().UnixNano())
 	xferMu.Lock()
@@ -792,13 +800,50 @@ func newProgress(w io.Writer, c net.Conn, dir direction, name, peer string, n, o
 		return p
 	}
 	p.bar = widget.NewProgressBar()
-	p.stat = widget.NewLabel("")
+	p.stat = widget.NewLabel(p.status(n))
+	link := newFileLink(path, name)
+	link.Truncation = fyne.TextTruncateEllipsis
 	p.row = container.NewBorder(nil, nil,
-		fixedLabel(widget.NewLabel(arrows[dir]+name), sampleTransferName),
-		container.NewHBox(fixedLabel(p.stat, sampleTransferStat), widget.NewButton("Cancel", func() { p.cancelled.Store(true); c.Close() })),
+		fixedWidth(container.NewBorder(nil, nil, widget.NewLabel(arrows[dir]), nil, link), sampleTransferName),
+		container.NewHBox(fixedLabel(p.stat, sampleTransferStat), widget.NewButton("Cancel", p.cancel)),
 		p.bar)
 	fyne.Do(func() { transfers.Add(p.row) })
 	return p
+}
+
+// cancel is the Cancel button: it marks the transfer cancelled and drops its
+// current connection.
+func (p *progress) cancel() {
+	p.cancelled.Store(true)
+	xferMu.Lock()
+	defer xferMu.Unlock()
+	if p.conn != nil {
+		p.conn.Close()
+	}
+}
+
+// setConn points the transfer at the connection now carrying it (nil between
+// the files of a folder copy, so hashing the next one is not a stall).
+func (p *progress) setConn(c net.Conn) {
+	if p == nil {
+		return
+	}
+	xferMu.Lock()
+	defer xferMu.Unlock()
+	p.conn = c
+	p.moved.Store(time.Now().UnixNano())
+}
+
+// countingWriter writes to w and counts the bytes on p (which may be nil).
+type countingWriter struct {
+	w io.Writer
+	p *progress
+}
+
+func (c countingWriter) Write(b []byte) (int, error) {
+	n, err := c.w.Write(b)
+	c.p.add(int64(n))
+	return n, err
 }
 
 func (p *progress) done() {
@@ -828,14 +873,20 @@ func (p *progress) add(n int64) {
 	}
 	if gui && (time.Since(p.last) > 100*time.Millisecond || done == p.of) {
 		p.last = time.Now()
-		v := float64(done) / float64(p.of)
-		speed := float64(done-p.from) / time.Since(p.start).Seconds()
-		stat := humanBytes(speed) + "/s"
-		if speed > 0 {
-			stat += "  ETA " + (time.Duration(float64(p.of-done)/speed) * time.Second).Round(time.Second).String()
-		}
+		v := float64(done) / float64(max(p.of, 1))
+		stat := p.status(done)
 		fyne.Do(func() { p.bar.SetValue(v); p.stat.SetText(stat) })
 	}
+}
+
+// status is the row's text: how much of how much, speed and time left.
+func (p *progress) status(done int64) string {
+	stat := humanBytes(float64(done)) + " of " + humanBytes(float64(p.of))
+	if secs := time.Since(p.start).Seconds(); secs > 0 && done > p.from {
+		speed := float64(done-p.from) / secs
+		stat += "  " + humanBytes(speed) + "/s  ETA " + (time.Duration(float64(p.of-done)/speed) * time.Second).Round(time.Second).String()
+	}
+	return stat
 }
 
 func humanBytes(b float64) string {
@@ -869,7 +920,7 @@ func send(p *peer, h header, body *os.File) error {
 	}
 	if off.Delta {
 		setWaiting(body, nil)
-		pr := newProgress(c, c, sending, h.Name, p.Name, 0, h.Size)
+		pr := newProgress(c, c, sending, h.Name, body.Name(), p.Name, 0, h.Size)
 		defer pr.done()
 		_, err := deltaSend(c, body, h.Size, off.Sums, pr)
 		if pr.cancelled.Load() {
@@ -881,7 +932,7 @@ func send(p *peer, h header, body *os.File) error {
 		return err
 	}
 	setWaiting(body, nil) // connected: from here it shows as a running transfer
-	pr := newProgress(c, c, sending, h.Name, p.Name, off.Offset, h.Size)
+	pr := newProgress(c, c, sending, h.Name, body.Name(), p.Name, off.Offset, h.Size)
 	defer pr.done()
 	_, err = io.Copy(pr, body)
 	if pr.cancelled.Load() {
@@ -1061,11 +1112,11 @@ func handle(c net.Conn) {
 		t := time.Now()
 		var n int64
 		if h.Delta {
-			pr := newProgress(f, c, receiving, name, h.From, 0, h.Size)
+			pr := newProgress(f, c, receiving, name, part, h.From, 0, h.Size)
 			n, err = deltaRecv(r, f, h.Size, pr)
 			pr.done()
 		} else {
-			pr := newProgress(f, c, receiving, name, h.From, have, h.Size)
+			pr := newProgress(f, c, receiving, name, part, h.From, have, h.Size)
 			n, err = io.CopyN(pr, r, h.Size-have)
 			pr.done()
 			if err == nil && n != h.Size-have {

@@ -46,7 +46,7 @@ func TestControlFiles(t *testing.T) {
 	}
 
 	pushed := filepath.Join(dir, "pushed.bin")
-	if r, err := putFile(p, "put", src, pushed); err != nil || !r.OK {
+	if r, err := putFile(p, "put", src, pushed, nil); err != nil || !r.OK {
 		t.Fatalf("put: %+v err=%v", r, err)
 	}
 	if got, _ := os.ReadFile(pushed); !bytes.Equal(got, data) {
@@ -54,7 +54,7 @@ func TestControlFiles(t *testing.T) {
 	}
 
 	pulled := filepath.Join(dir, "pulled.bin")
-	if r, err := getFile(p, pushed, pulled); err != nil || !r.OK {
+	if r, err := getFile(p, pushed, pulled, nil); err != nil || !r.OK {
 		t.Fatalf("get: %+v err=%v", r, err)
 	}
 	if got, _ := os.ReadFile(pulled); !bytes.Equal(got, data) {
@@ -69,7 +69,7 @@ func TestControlStatus(t *testing.T) {
 	remoteOn, remotePw = true, "secret"
 	p := ctrlListener(t)
 
-	pr := newProgress(nil, nil, receiving, "big.iso", "sender", 10, 100)
+	pr := newProgress(nil, nil, receiving, "big.iso", "big.iso", "sender", 10, 100)
 	id := registerJob(func() {}, jobInfo{From: "agent", Line: "build.cmd"})
 	r, err := callControl(p, "status", struct{}{})
 	if err != nil || !r.OK {

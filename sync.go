@@ -54,8 +54,11 @@ func scanTree(root string) (exists, isDir bool, entries []scanEntry, err error) 
 	if os.IsNotExist(err) {
 		return false, false, nil, nil
 	}
-	if err != nil || !st.IsDir() {
-		return err == nil, false, nil, err
+	if err != nil {
+		return false, false, nil, err
+	}
+	if !st.IsDir() { // a file: one entry, its size
+		return true, false, []scanEntry{{Size: st.Size()}}, nil
 	}
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -174,12 +177,97 @@ func removedAncestor(p string, gone map[string]bool) bool {
 	return false
 }
 
-// pushDir syncs the local folder into remote on p.
-func pushDir(p *peer, local, remote string, mode syncMode) (ctrlResp, error) {
-	_, isDir, src, err := scanTree(local)
-	if err != nil || !isDir {
-		return ctrlResp{}, fmt.Errorf("%s is not a folder: %v", local, err)
+// push copies a local file or folder to remote on p, with a progress row
+// and, when done, a log line linking the local path.
+func push(p *peer, local, remote string, mode syncMode) (ctrlResp, error) {
+	exists, isDir, src, err := scanTree(local)
+	if err != nil {
+		return ctrlResp{}, err
 	}
+	if !exists {
+		return ctrlResp{}, fmt.Errorf("%s does not exist", local)
+	}
+	var r ctrlResp
+	if isDir {
+		r, err = pushDir(p, local, remote, mode, src)
+	} else {
+		r, err = copyOne(p, local, src[0].Size, sending, func(pr *progress) (ctrlResp, error) { return putFile(p, "put", local, remote, pr) })
+	}
+	if err == nil && r.OK {
+		appendFileLog("pushed ", local, fmt.Sprintf(" to %s:%s (%s)", p.Name, remote, syncSummary(r)))
+	}
+	return r, err
+}
+
+// pull copies a file or folder remote on p to local, with a progress row and,
+// when done, a log line linking the local path.
+func pull(p *peer, remote, local string, mode syncMode) (ctrlResp, error) {
+	l, err := callControl(p, "scan", scanArgs{Path: remote})
+	if err != nil {
+		return ctrlResp{}, err
+	}
+	var r ctrlResp
+	if l.OK && l.IsDir { // !OK: a peer without scan; treat remote as a file
+		r, err = pullDir(p, remote, local, mode, l.Entries)
+	} else {
+		r, err = copyOne(p, local, l.N, receiving, func(pr *progress) (ctrlResp, error) { return getFile(p, remote, local, pr) })
+	}
+	if err == nil && r.OK {
+		appendFileLog("pulled ", local, fmt.Sprintf(" from %s:%s (%s)", p.Name, remote, syncSummary(r)))
+	}
+	return r, err
+}
+
+// copyOne runs one file copy of size bytes under its own progress row.
+func copyOne(p *peer, local string, size int64, dir direction, run func(*progress) (ctrlResp, error)) (ctrlResp, error) {
+	pr := newProgress(nil, nil, dir, filepath.Base(local), local, p.Name, 0, size)
+	defer pr.done()
+	return run(pr)
+}
+
+func syncSummary(r ctrlResp) string {
+	s := humanBytes(float64(r.N)) + ", " + humanBytes(float64(r.Sent)) + " sent"
+	if r.Files > 0 {
+		s += fmt.Sprintf(", %d files", r.Files)
+	}
+	if r.Removed > 0 {
+		s += fmt.Sprintf(", %d removed", r.Removed)
+	}
+	return s
+}
+
+// copyTree delta-copies every file of a sync plan under one progress row
+// spanning the whole folder. copyFile copies one file by its relative path.
+func copyTree(p *peer, root string, dir direction, files []scanEntry, out ctrlResp, copyFile func(rel string, pr *progress) (ctrlResp, error)) (ctrlResp, error) {
+	var total int64
+	for _, f := range files {
+		total += f.Size
+	}
+	pr := newProgress(nil, nil, dir, filepath.Base(root)+"/", root, p.Name, 0, total)
+	defer pr.done()
+	for _, f := range files {
+		if pr.cancelled.Load() {
+			return out, errCancelled
+		}
+		fr, err := copyFile(f.Path, pr)
+		if pr.cancelled.Load() {
+			return out, errCancelled
+		}
+		if err == nil && !fr.OK {
+			err = fmt.Errorf("%s", fr.Err)
+		}
+		if err != nil {
+			return out, fmt.Errorf("%s: %w", f.Path, err)
+		}
+		out.Files++
+		out.N += f.Size
+		out.Sent += fr.Sent
+	}
+	return out, nil
+}
+
+// pushDir syncs the local folder into remote on p.
+func pushDir(p *peer, local, remote string, mode syncMode, src []scanEntry) (ctrlResp, error) {
 	r, err := callControl(p, "scan", scanArgs{Path: remote})
 	if err != nil || !r.OK {
 		return r, err
@@ -194,20 +282,9 @@ func pushDir(p *peer, local, remote string, mode syncMode) (ctrlResp, error) {
 	if t, err := callControl(p, "prepare", prepareArgs{Root: remote, Remove: remove, Mkdir: mkdir}); err != nil || !t.OK {
 		return t, err
 	}
-	out := ctrlResp{OK: true, Removed: len(remove)}
-	for _, f := range files {
-		fr, err := putFile(p, "put", filepath.Join(local, filepath.FromSlash(f.Path)), remote+"/"+f.Path)
-		if err == nil && !fr.OK {
-			err = fmt.Errorf("%s", fr.Err)
-		}
-		if err != nil {
-			return out, fmt.Errorf("%s: %w", f.Path, err)
-		}
-		out.Files++
-		out.N += f.Size
-		out.Sent += fr.Sent
-	}
-	return out, nil
+	return copyTree(p, local, sending, files, ctrlResp{OK: true, Removed: len(remove)}, func(rel string, pr *progress) (ctrlResp, error) {
+		return putFile(p, "put", filepath.Join(local, filepath.FromSlash(rel)), remote+"/"+rel, pr)
+	})
 }
 
 // pullDir syncs remote on p into the local folder.
@@ -226,18 +303,7 @@ func pullDir(p *peer, remote, local string, mode syncMode, src []scanEntry) (ctr
 	if err := prepareTree(prepareArgs{Root: local, Remove: remove, Mkdir: mkdir}); err != nil {
 		return ctrlResp{}, err
 	}
-	out := ctrlResp{OK: true, Removed: len(remove)}
-	for _, f := range files {
-		fr, err := getFile(p, remote+"/"+f.Path, filepath.Join(local, filepath.FromSlash(f.Path)))
-		if err == nil && !fr.OK {
-			err = fmt.Errorf("%s", fr.Err)
-		}
-		if err != nil {
-			return out, fmt.Errorf("%s: %w", f.Path, err)
-		}
-		out.Files++
-		out.N += f.Size
-		out.Sent += fr.Sent
-	}
-	return out, nil
+	return copyTree(p, local, receiving, files, ctrlResp{OK: true, Removed: len(remove)}, func(rel string, pr *progress) (ctrlResp, error) {
+		return getFile(p, remote+"/"+rel, filepath.Join(local, filepath.FromSlash(rel)), pr)
+	})
 }

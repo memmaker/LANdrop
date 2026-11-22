@@ -318,7 +318,7 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 	case "put":
 		var a putArgs
 		json.Unmarshal(h.Data, &a)
-		recvFile(r, reply, a)
+		recvFile(c, r, reply, a, h.From)
 	case "update":
 		var a putArgs
 		json.Unmarshal(h.Data, &a)
@@ -332,13 +332,17 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 	case "get":
 		var a getArgs
 		json.Unmarshal(h.Data, &a)
-		sendFile(c, reply, a)
+		sendFile(c, reply, a, h.From)
 	case "scan":
 		var a scanArgs
 		json.Unmarshal(h.Data, &a)
 		exists, isDir, entries, err := scanTree(a.Path)
 		if err != nil {
 			reply(ctrlResp{Err: err.Error()})
+			return
+		}
+		if !isDir && len(entries) == 1 { // a file: its size, no entries
+			reply(ctrlResp{OK: true, Exists: exists, N: entries[0].Size})
 			return
 		}
 		reply(ctrlResp{OK: true, Exists: exists, IsDir: isDir, Entries: entries})
@@ -348,6 +352,9 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 		if err := prepareTree(a); err != nil {
 			reply(ctrlResp{Err: err.Error()})
 			return
+		}
+		if len(a.Remove) > 0 {
+			appendFileLog("mirror from "+h.From+" removed in ", expandHome(a.Root), fmt.Sprintf(": %d entries", len(a.Remove)))
 		}
 		reply(ctrlResp{OK: true})
 	default:
@@ -367,7 +374,7 @@ func expandHome(p string) string {
 
 // recvFile (op "put") writes an incoming byte stream to an explicit path. It
 // acks readiness, reads exactly a.Size bytes, then reports the final status.
-func recvFile(r *bufio.Reader, reply func(ctrlResp), a putArgs) {
+func recvFile(c net.Conn, r *bufio.Reader, reply func(ctrlResp), a putArgs, from string) {
 	path := expandHome(a.Path)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		reply(ctrlResp{Err: err.Error()})
@@ -390,11 +397,14 @@ func recvFile(r *bufio.Reader, reply func(ctrlResp), a putArgs) {
 			return
 		}
 		reply(ctrlResp{OK: true, Delta: true, Sums: sums})
-		n, err := deltaRecv(r, f, a.Size, nil)
+		pr := newProgress(f, c, receiving, filepath.Base(path), path, from, 0, a.Size)
+		defer pr.done()
+		n, err := deltaRecv(r, f, a.Size, pr)
 		if err != nil {
 			reply(ctrlResp{Err: err.Error(), Sent: n})
 			return
 		}
+		logCopied("received ", path, " from ", from, a.Size, n)
 		reply(ctrlResp{OK: true, N: a.Size, Sent: n})
 		return
 	}
@@ -405,17 +415,30 @@ func recvFile(r *bufio.Reader, reply func(ctrlResp), a putArgs) {
 	}
 	defer f.Close()
 	reply(ctrlResp{OK: true}) // ready; sender starts streaming
-	n, err := io.CopyN(f, r, a.Size)
+	pr := newProgress(f, c, receiving, filepath.Base(path), path, from, 0, a.Size)
+	defer pr.done()
+	n, err := io.CopyN(pr, r, a.Size)
 	if err != nil {
 		reply(ctrlResp{Err: err.Error(), N: n})
 		return
 	}
+	logCopied("received ", path, " from ", from, a.Size, n)
 	reply(ctrlResp{OK: true, N: n})
+}
+
+// logCopied logs a file this side received or served for a push/pull, with a
+// link. Files already identical (nothing crossed the network) are not logged,
+// so re-syncing a large folder does not flood the log.
+func logCopied(verb, path, dir, peer string, size, sent int64) {
+	if sent == 0 && size > 0 {
+		return
+	}
+	appendFileLog(verb, path, fmt.Sprintf("%s%s (%s, %s sent)", dir, peer, humanBytes(float64(size)), humanBytes(float64(sent))))
 }
 
 // sendFile (op "get") streams an explicit path back to the requester: a status
 // with the size, then the raw bytes.
-func sendFile(c net.Conn, reply func(ctrlResp), a getArgs) {
+func sendFile(c net.Conn, reply func(ctrlResp), a getArgs, to string) {
 	f, err := os.Open(expandHome(a.Path))
 	if err != nil {
 		reply(ctrlResp{Err: err.Error()})
@@ -427,13 +450,19 @@ func sendFile(c net.Conn, reply func(ctrlResp), a getArgs) {
 		reply(ctrlResp{Err: "not a regular file"})
 		return
 	}
+	pr := newProgress(c, c, sending, filepath.Base(f.Name()), f.Name(), to, 0, st.Size())
+	defer pr.done()
 	if a.Delta {
 		reply(ctrlResp{OK: true, N: st.Size(), Delta: true})
-		deltaSend(c, f, st.Size(), a.Sums, nil)
+		if n, err := deltaSend(c, f, st.Size(), a.Sums, pr); err == nil {
+			logCopied("sent ", f.Name(), " to ", to, st.Size(), n)
+		}
 		return
 	}
 	reply(ctrlResp{OK: true, N: st.Size()})
-	io.Copy(c, f)
+	if n, err := io.Copy(pr, f); err == nil {
+		logCopied("sent ", f.Name(), " to ", to, st.Size(), n)
+	}
 }
 
 func runExec(a execArgs, from string) ctrlResp {
@@ -513,8 +542,8 @@ func request(p *peer, typ, op string, data any) (ctrlResp, error) {
 }
 
 // putFile streams a local file to p with control op "put" (written at remote)
-// or "update" (installed as p's new LANdrop binary).
-func putFile(p *peer, op, local, remote string) (ctrlResp, error) {
+// or "update" (installed as p's new LANdrop binary), counting on pr (may be nil).
+func putFile(p *peer, op, local, remote string, pr *progress) (ctrlResp, error) {
 	f, err := os.Open(local)
 	if err != nil {
 		return ctrlResp{}, err
@@ -542,11 +571,13 @@ func putFile(p *peer, op, local, remote string) (ctrlResp, error) {
 	if !ack.OK {
 		return ack, nil
 	}
+	pr.setConn(c)
+	defer pr.setConn(nil)
 	if ack.Delta {
-		if _, err := deltaSend(c, f, st.Size(), ack.Sums, nil); err != nil {
+		if _, err := deltaSend(c, f, st.Size(), ack.Sums, pr); err != nil {
 			return ctrlResp{}, err
 		}
-	} else if _, err := io.Copy(c, f); err != nil {
+	} else if _, err := io.Copy(countingWriter{c, pr}, f); err != nil {
 		return ctrlResp{}, err
 	}
 	var done ctrlResp
@@ -556,8 +587,9 @@ func putFile(p *peer, op, local, remote string) (ctrlResp, error) {
 	return done, nil
 }
 
-// getFile pulls remote from p and writes it to the local path.
-func getFile(p *peer, remote, local string) (ctrlResp, error) {
+// getFile pulls remote from p and writes it to the local path, counting on pr
+// (may be nil).
+func getFile(p *peer, remote, local string, pr *progress) (ctrlResp, error) {
 	if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
 		return ctrlResp{}, err
 	}
@@ -593,10 +625,12 @@ func getFile(p *peer, remote, local string) (ctrlResp, error) {
 	if !resp.OK {
 		return resp, nil
 	}
+	pr.setConn(c)
+	defer pr.setConn(nil)
 	// Bytes the decoder read past the JSON status are the start of the file.
 	src := io.MultiReader(dec.Buffered(), c)
 	if resp.Delta {
-		n, err := deltaRecv(src, f, resp.N, nil)
+		n, err := deltaRecv(src, f, resp.N, pr)
 		if err != nil {
 			return ctrlResp{}, err
 		}
@@ -606,7 +640,7 @@ func getFile(p *peer, remote, local string) (ctrlResp, error) {
 	if err := f.Truncate(0); err != nil {
 		return ctrlResp{}, err
 	}
-	n, err := io.CopyN(f, src, resp.N)
+	n, err := io.CopyN(countingWriter{f, pr}, src, resp.N)
 	if err != nil {
 		return ctrlResp{}, err
 	}

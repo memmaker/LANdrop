@@ -312,11 +312,7 @@ func startMCP() {
 			if err != nil {
 				return nil, ctrlResp{}, err
 			}
-			if st, err := os.Stat(in.Local); err == nil && st.IsDir() {
-				r, err := pushDir(p, in.Local, in.Remote, cmp.Or(in.Mode, syncAdditive))
-				return nil, r, err
-			}
-			r, err := putFile(p, "put", in.Local, in.Remote)
+			r, err := push(p, in.Local, in.Remote, cmp.Or(in.Mode, syncAdditive))
 			return nil, r, err
 		})
 
@@ -327,7 +323,7 @@ func startMCP() {
 			if err != nil {
 				return nil, ctrlResp{}, err
 			}
-			r, err := putFile(p, "update", in.Local, "")
+			r, err := putFile(p, "update", in.Local, "", nil)
 			return nil, r, err
 		})
 
@@ -338,12 +334,7 @@ func startMCP() {
 			if err != nil {
 				return nil, ctrlResp{}, err
 			}
-			l, err := callControl(p, "scan", scanArgs{Path: in.Remote})
-			if err == nil && l.OK && l.IsDir {
-				r, err := pullDir(p, in.Remote, in.Local, cmp.Or(in.Mode, syncAdditive), l.Entries)
-				return nil, r, err
-			}
-			r, err := getFile(p, in.Remote, in.Local)
+			r, err := pull(p, in.Remote, in.Local, cmp.Or(in.Mode, syncAdditive))
 			return nil, r, err
 		})
 
