@@ -7,6 +7,8 @@ import (
 	"strings"
 	"unsafe"
 
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/driver/desktop"
 	"golang.org/x/sys/windows"
 )
 
@@ -113,3 +115,112 @@ func pressChord(chord string) error {
 	}
 	return sendAll(ev)
 }
+
+// ---- screen-sharing input: mouse and physical keys via SendInput ----
+
+const (
+	inputMouse         = 0
+	mouseMove          = 0x0001
+	mouseWheel         = 0x0800
+	mouseHWheel        = 0x1000
+	mouseAbsolute      = 0x8000
+	keyeventfExtended  = 0x0001
+	wheelPerFyneUnit   = 12 // Fyne reports ~10 units per notch, Windows wants 120
+	absoluteCoordRange = 65535
+)
+
+func inputPermission() error { return nil }
+
+// mouseIn builds a MOUSEINPUT: dx, dy, mouseData, dwFlags at the union start.
+func mouseIn(dx, dy int32, data int32, flags uint32) input {
+	var in input
+	in.Type = inputMouse
+	p := unsafe.Pointer(&in.Data[0])
+	*(*int32)(p) = dx
+	*(*int32)(unsafe.Pointer(uintptr(p) + 4)) = dy
+	*(*int32)(unsafe.Pointer(uintptr(p) + 8)) = data
+	*(*uint32)(unsafe.Pointer(uintptr(p) + 12)) = flags
+	return in
+}
+
+var winButtonFlags = map[mouseButton][2]uint32{ // down, up
+	btnLeft: {0x0002, 0x0004}, btnRight: {0x0008, 0x0010}, btnMiddle: {0x0020, 0x0040},
+}
+
+type injector struct{}
+
+// ponytail: absolute coords cover the primary monitor, which is what shareDisplay captures.
+func (injector) inject(e remoteEvent) error {
+	x, y := int32(e.X*absoluteCoordRange), int32(e.Y*absoluteCoordRange)
+	switch e.Kind {
+	case evMove:
+		return sendAll([]input{mouseIn(x, y, 0, mouseMove|mouseAbsolute)})
+	case evDown, evUp:
+		f, ok := winButtonFlags[e.Button]
+		if !ok {
+			return fmt.Errorf("unknown mouse button %d", e.Button)
+		}
+		bf := f[0]
+		if e.Kind == evUp {
+			bf = f[1]
+		}
+		return sendAll([]input{mouseIn(x, y, 0, mouseMove|mouseAbsolute|bf)})
+	case evScroll:
+		var ev []input
+		if e.DY != 0 {
+			ev = append(ev, mouseIn(0, 0, int32(e.DY*wheelPerFyneUnit), mouseWheel))
+		}
+		if e.DX != 0 {
+			ev = append(ev, mouseIn(0, 0, int32(-e.DX*wheelPerFyneUnit), mouseHWheel))
+		}
+		return sendAll(ev)
+	case evKeyDown, evKeyUp:
+		vk, ok := winKeyVK[e.Key]
+		if !ok {
+			return fmt.Errorf("unmapped key %q", e.Key)
+		}
+		var flags uint32
+		if winExtended[e.Key] {
+			flags |= keyeventfExtended
+		}
+		if e.Kind == evKeyUp {
+			flags |= keyeventfKeyup
+		}
+		return sendAll([]input{kbInput(vk, 0, flags)})
+	}
+	return fmt.Errorf("unknown event %q", e.Kind)
+}
+
+// winExtended keys need KEYEVENTF_EXTENDEDKEY or Windows reads them as numpad keys.
+var winExtended = map[fyne.KeyName]bool{
+	fyne.KeyLeft: true, fyne.KeyRight: true, fyne.KeyUp: true, fyne.KeyDown: true,
+	fyne.KeyHome: true, fyne.KeyEnd: true, fyne.KeyPageUp: true, fyne.KeyPageDown: true,
+	fyne.KeyInsert: true, fyne.KeyDelete: true, desktop.KeyControlRight: true, desktop.KeyAltRight: true,
+	desktop.KeySuperLeft: true, desktop.KeySuperRight: true,
+}
+
+var winKeyVK = func() map[fyne.KeyName]uint16 {
+	m := map[fyne.KeyName]uint16{
+		fyne.KeyReturn: 0x0D, fyne.KeyEnter: 0x0D, fyne.KeyTab: 0x09, fyne.KeyBackspace: 0x08,
+		fyne.KeyEscape: 0x1B, fyne.KeySpace: 0x20, fyne.KeyDelete: 0x2E, fyne.KeyInsert: 0x2D,
+		fyne.KeyHome: 0x24, fyne.KeyEnd: 0x23, fyne.KeyPageUp: 0x21, fyne.KeyPageDown: 0x22,
+		fyne.KeyLeft: 0x25, fyne.KeyUp: 0x26, fyne.KeyRight: 0x27, fyne.KeyDown: 0x28,
+		fyne.KeySemicolon: 0xBA, fyne.KeyEqual: 0xBB, fyne.KeyComma: 0xBC, fyne.KeyMinus: 0xBD,
+		fyne.KeyPeriod: 0xBE, fyne.KeySlash: 0xBF, fyne.KeyBackTick: 0xC0, fyne.KeyLeftBracket: 0xDB,
+		fyne.KeyBackslash: 0xDC, fyne.KeyRightBracket: 0xDD, fyne.KeyApostrophe: 0xDE,
+		desktop.KeyShiftLeft: 0xA0, desktop.KeyShiftRight: 0xA1, desktop.KeyControlLeft: 0xA2,
+		desktop.KeyControlRight: 0xA3, desktop.KeyAltLeft: 0xA4, desktop.KeyAltRight: 0xA5,
+		desktop.KeySuperLeft: 0x5B, desktop.KeySuperRight: 0x5C, desktop.KeyMenu: 0x5D,
+		desktop.KeyCapsLock: 0x14, desktop.KeyPrintScreen: 0x2C,
+	}
+	for c := 'A'; c <= 'Z'; c++ { // VK codes equal ASCII for letters and digits
+		m[fyne.KeyName(string(c))] = uint16(c)
+	}
+	for c := '0'; c <= '9'; c++ {
+		m[fyne.KeyName(string(c))] = uint16(c)
+	}
+	for i := 1; i <= 12; i++ {
+		m[fyne.KeyName(fmt.Sprintf("F%d", i))] = uint16(0x6F + i)
+	}
+	return m
+}()

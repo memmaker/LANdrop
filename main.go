@@ -236,6 +236,11 @@ func main() {
 			go sendPath(p, path, filepath.Base(path), time.Now().Format(xferLayout))
 		}, w)
 	})
+	screenBtn := widget.NewButton("Screen…", func() {
+		if p := target(w); p != nil {
+			go openScreen(p)
+		}
+	})
 	// Hotspot: one toggle for the whole LAN, see hotspot.go.
 	hotspotLabel := map[wifiMode]string{wifiRouter: "Hotspot", wifiHost: "Stop Hotspot", wifiClient: "Stop Hotspot"}
 	var hotspot *widget.Button
@@ -313,7 +318,7 @@ func main() {
 
 	ctrlBar := container.NewVBox(container.NewBorder(nil, nil, remote, nil, pw), banner)
 	split := container.NewHSplit(peerList,
-		container.NewBorder(ctrlBar, container.NewBorder(nil, nil, nil, container.NewHBox(sub, hotspotSlot, sendFile), msg), nil, nil, container.NewBorder(nil, transfers, nil, nil, logScroll)))
+		container.NewBorder(ctrlBar, container.NewBorder(nil, nil, nil, container.NewHBox(sub, hotspotSlot, screenBtn, sendFile), msg), nil, nil, container.NewBorder(nil, transfers, nil, nil, logScroll)))
 	split.Offset = 0.3
 	w.SetContent(withTooltips(split))
 	w.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {

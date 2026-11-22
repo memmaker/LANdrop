@@ -171,6 +171,9 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 			return
 		}
 		reply(ctrlResp{OK: true})
+	case "screen":
+		reply(ctrlResp{OK: true})
+		serveScreen(c, r, h.From)
 	case "status":
 		s := snapshot()
 		reply(ctrlResp{OK: true, Stat: &s})

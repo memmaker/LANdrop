@@ -49,6 +49,16 @@ them): **Screen Recording** for `screenshot`, **Accessibility** for
 `send_input`. Both are requested the first time they are used, under System
 Settings › Privacy & Security.
 
+## Screen sharing
+
+Select a peer and press **Screen…** to see its primary display in a new window
+and drive it with your mouse and keyboard, like VNC. The peer must allow remote
+control with the same passphrase; its banner shows the session and the
+**Kill switch** ends it. Only changed 128 px tiles are sent (JPEG), on a TCP
+connection of their own. Keys are sent by physical position (US layout), so
+on a Windows peer Cmd is the Windows key, not Ctrl. macOS peers need **Screen
+Recording** and **Accessibility**.
+
 ## Hotspot mode
 
 The **Hotspot** button moves every LANdrop machine off the Wi-Fi router onto a
