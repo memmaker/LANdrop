@@ -5,7 +5,11 @@ description: Drive and deploy LANdrop across the LAN through its MCP server (htt
 
 # LANdrop operations
 
-LANdrop's running app serves MCP on `http://127.0.0.1:7788` (localhost only).
+LANdrop's running app serves MCP on `http://127.0.0.1:7788` (localhost only),
+registered in Claude Code as server `landrop`: call its tools directly
+(`mcp__landrop__<tool>`), never through curl or a helper script. If they are
+missing, LANdrop is not running here or the server is not registered
+(`claude mcp add --scope user --transport http landrop http://127.0.0.1:7788`).
 A peer obeys control requests only with **Allow Remote Control** on and the
 same **passphrase** as this machine. Peers: `list_peers`; the id is
 `HOST-<pid>` and changes on every restart, so address peers by **name**
