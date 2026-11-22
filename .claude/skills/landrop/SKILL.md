@@ -40,7 +40,11 @@ All builds at once: `status {"peers": ["AirForceOne", "Workhorse", "Zephyr"]}`.
   `mirror` (exact copy, deletes extras); reply adds `files`, `skipped`,
   `removed`. Same size + mtime = skipped unless `checksum: true`;
   `connections` (default 4, 1..16) sets parallelism.
-  While running they show in `status` transfers (a folder is one row).
+  They run detached: the reply is the started job (`id`, `state: running`)
+  per peer. Poll `status` (this machine) and find the job in `sync_jobs` by
+  `id`: `done` with `result` (n, sent, files, skipped, removed) or `failed`
+  with `error`. While bytes move, `transfers` shows progress (a folder is
+  one row); the compare/hash phase before that shows only as `running`.
 
 ## Which build runs where
 

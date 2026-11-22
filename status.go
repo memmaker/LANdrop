@@ -53,6 +53,7 @@ type status struct {
 	WifiMode      wifiMode       `json:"wifi_mode"`
 	Transfers     []transferInfo `json:"transfers"`
 	ExecJobs      []jobInfo      `json:"exec_jobs"`
+	SyncJobs      []syncJob      `json:"sync_jobs"` // push/pull jobs this machine started, finished ones included
 }
 
 // Chat-style file transfers: the running ones in either direction, and sends
@@ -78,7 +79,7 @@ func setWaiting(f *os.File, info *transferInfo) {
 }
 
 func snapshot() status {
-	s := status{Name: myName(), Build: buildID(), RemoteControl: remoteAllowed(), WifiMode: currentMode(), Transfers: []transferInfo{}, ExecJobs: []jobInfo{}}
+	s := status{Name: myName(), Build: buildID(), RemoteControl: remoteAllowed(), WifiMode: currentMode(), Transfers: []transferInfo{}, ExecJobs: []jobInfo{}, SyncJobs: syncJobList()}
 	xferMu.Lock()
 	for p := range xfers {
 		s.Transfers = append(s.Transfers, transferInfo{Name: p.name, Dir: p.dir, State: xferRunning, Peer: p.peer, Done: p.n.Load(), Size: p.of, Started: p.start})
