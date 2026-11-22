@@ -510,6 +510,24 @@ func (l *fileLink) hideTip() {
 	}
 }
 
+// showPath reveals path in Finder/Explorer. If it is gone (moved, deleted),
+// it shows the nearest folder above it that still exists, and says so.
+func showPath(path string) error {
+	p := filepath.Clean(path) // native separators: Explorer needs backslashes
+	if _, err := os.Stat(p); err == nil {
+		return revealFile(p)
+	}
+	for dir := filepath.Dir(p); ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(dir); err == nil {
+			appendLog(p + " no longer exists, showing " + dir)
+			return openFile(dir)
+		}
+		if dir == filepath.Dir(dir) {
+			return fmt.Errorf("no longer exists")
+		}
+	}
+}
+
 // leaf is the last element of a path in either OS's notation.
 func leaf(p string) string {
 	p = strings.TrimRight(p, `/\`)
@@ -534,9 +552,15 @@ func (l *fileLink) Tapped(e *fyne.PointEvent) {
 		}
 	}
 	menu := fyne.NewMenu("",
-		fyne.NewMenuItem("Show", func() { run("show", func() error { return revealFile(l.path) }) }),
+		fyne.NewMenuItem("Show", func() { run("show", func() error { return showPath(l.path) }) }),
 		fyne.NewMenuItem("Open", func() {
-			run("open", func() error { return openFile(l.path) })
+			run("open", func() error {
+				p := filepath.Clean(l.path)
+				if _, err := os.Stat(p); err != nil {
+					return fmt.Errorf("no longer exists")
+				}
+				return openFile(p)
+			})
 		}))
 	widget.ShowPopUpMenuAtPosition(menu, fyne.CurrentApp().Driver().CanvasForObject(l), e.AbsolutePosition)
 }
