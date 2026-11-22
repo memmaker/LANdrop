@@ -133,7 +133,7 @@ func startMCP() {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "status",
-		Description: "Report what a machine is doing right now: running file transfers with progress, running exec jobs, the Wi-Fi mode (router, hotspot-host, hotspot-client), whether remote control is on, and the LANdrop build (git commit and time, marked dirty if built from uncommitted changes). Without a peer it reports this machine."},
+		Description: "Report what a machine is doing right now: running file transfers with progress (drops, push and pull; a folder is one transfer), running exec jobs, the Wi-Fi mode (router, hotspot-host, hotspot-client), whether remote control is on, and the LANdrop build (git commit and time, marked dirty if built from uncommitted changes). Without a peer it reports this machine."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in statusIn) (*mcp.CallToolResult, status, error) {
 			if in.Peer == "" {
 				return nil, snapshot(), nil
