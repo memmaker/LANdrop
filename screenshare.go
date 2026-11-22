@@ -2,20 +2,24 @@
 // control request (same toggle + passphrase gate as every remote op), then the
 // connection carries changed screen tiles one way and input events the other.
 //
-// Host -> viewer: tiles. A tile is a tileHdr then N bytes of JPEG. Only tiles
-// that changed since the previous frame are sent (idea from
-// github.com/wangke0809/GiaoScreenSharing, but over TCP with an exact diff, so
-// nothing is ever lost and no periodic full refresh is needed). A header with
-// N == 0 ends the frame. TCP backpressure paces capture to the link speed.
+// Host -> viewer: messages, each a tileHdr then N payload bytes. Per frame, only
+// the tiles that changed are sent (TurboVNC/Tight model): the OS capture API
+// reports dirty rectangles (ScreenCaptureKit, DXGI Desktop Duplication), an
+// exact byte diff drops tiles that did not really change, and each remaining
+// tile is encoded lossless (flate) when it has few colours, as text and UI do,
+// else as JPEG. Codec end closes a frame. TCP backpressure paces capture to
+// the link speed and keeps no stale frames queued.
 //
 // Viewer -> host: one JSON remoteEvent per line. Mouse positions are
 // normalized to 0..1 over the shared display, so neither side cares about the
-// other's resolution, DPI or Retina scale.
+// other's resolution, DPI or Retina scale. The remote cursor shape is sent on
+// change and shown as the viewer's own pointer, so pointer motion has no lag.
 package main
 
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -23,30 +27,49 @@ import (
 	"image"
 	"image/draw"
 	"image/jpeg"
+	"image/png"
 	"io"
 	"net"
+	"runtime"
+	"sync"
 	"time"
+	"unsafe"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/widget"
-	"github.com/kbinani/screenshot"
 )
 
 const (
-	shareDisplay  = 0 // ponytail: primary display only; add a display picker when someone has two screens to share
-	tileSize      = 128
-	tileQuality   = 70
-	frameInterval = time.Second / 30
-	maxTileBytes  = 16 << 20
-	frameTimeout  = 10 * time.Second // a viewer that takes longer per frame is gone
+	tileSize       = 128
+	tileQuality    = 70
+	flateMaxColors = 48 // a tile with at most this many colours goes lossless
+	frameInterval  = time.Second / 30
+	idleWait       = 100 * time.Millisecond // capture wait; also the cursor poll period
+	maxTileBytes   = 16 << 20
+	frameTimeout   = 10 * time.Second // a viewer that takes longer per frame is gone
+)
+
+type codec uint8
+
+const (
+	codecEnd    codec = iota // end of frame, N == 0
+	codecJPEG                // JPEG of the tile
+	codecFlate               // deflated RGBA rows of the tile
+	codecCursor              // PNG of the cursor; X, Y = hot spot
 )
 
 type tileHdr struct {
-	W, H uint16 // whole frame size in pixels
-	X, Y uint16 // tile origin
-	N    uint32 // JPEG length; 0 = end of frame
+	W, H  uint16 // whole frame size in pixels
+	X, Y  uint16 // tile origin (cursor: hot spot)
+	Codec codec
+	N     uint32 // payload length
+}
+
+// tileRect is the rectangle of the tile at (x, y) in a w x h frame.
+func tileRect(x, y, w, h int) image.Rectangle {
+	return image.Rect(x, y, x+tileSize, y+tileSize).Intersect(image.Rect(0, 0, w, h))
 }
 
 type evKind string
@@ -114,50 +137,209 @@ func serveScreen(c net.Conn, r *bufio.Reader, from string) {
 	appendLog("screen sharing with " + from + " ended")
 }
 
+// cursorShape is the host's pointer image, premultiplied RGBA, and its hot spot.
+type cursorShape struct {
+	img *image.RGBA
+	hot image.Point
+}
+
 func streamScreen(ctx context.Context, c net.Conn) error {
+	cp, err := newCapturer()
+	if err != nil {
+		return err
+	}
+	defer cp.close()
 	w := bufio.NewWriterSize(c, 1<<20)
-	var prev *image.RGBA
-	var jb bytes.Buffer
+	var prev *image.RGBA // what the viewer has
+	var lastCursor []byte
+	var lastPoll time.Time
 	for ctx.Err() == nil && remoteAllowed() {
 		start := time.Now()
-		img, err := screenshot.CaptureDisplay(shareDisplay)
+		img, dirty, changed, err := cp.next(idleWait)
 		if err != nil {
 			return err
 		}
-		b := img.Rect
-		if prev != nil && prev.Rect != b {
-			prev = nil // resolution changed: resend everything
-		}
 		c.SetWriteDeadline(time.Now().Add(frameTimeout))
-		for y := b.Min.Y; y < b.Max.Y; y += tileSize {
-			for x := b.Min.X; x < b.Max.X; x += tileSize {
-				t := image.Rect(x, y, x+tileSize, y+tileSize).Intersect(b)
-				if prev != nil && sameTile(img, prev, t) {
-					continue
-				}
-				jb.Reset()
-				if err := jpeg.Encode(&jb, img.SubImage(t), &jpeg.Options{Quality: tileQuality}); err != nil {
+		sent := false
+		if time.Since(lastPoll) >= idleWait {
+			lastPoll = time.Now()
+			if cur, ok := cp.cursor(); ok && !bytes.Equal(cur.img.Pix, lastCursor) {
+				lastCursor = bytes.Clone(cur.img.Pix)
+				var pb bytes.Buffer
+				if err := png.Encode(&pb, cur.img); err != nil {
 					return err
 				}
-				h := tileHdr{uint16(b.Dx()), uint16(b.Dy()), uint16(x - b.Min.X), uint16(y - b.Min.Y), uint32(jb.Len())}
-				if err := binary.Write(w, binary.BigEndian, h); err != nil {
+				if err := writeMsg(w, tileHdr{X: uint16(cur.hot.X), Y: uint16(cur.hot.Y), Codec: codecCursor}, pb.Bytes()); err != nil {
 					return err
 				}
-				if _, err := w.Write(jb.Bytes()); err != nil {
+				sent = true
+			}
+		}
+		if changed {
+			b := img.Rect
+			if prev == nil || prev.Rect != b {
+				prev, dirty = nil, nil // first frame or new resolution: send everything
+			}
+			tiles := changedTiles(img, prev, dirty)
+			for _, t := range encodeTiles(img, tiles) {
+				if t.err != nil {
+					return t.err
+				}
+				if err := writeMsg(w, tileHdr{uint16(b.Dx()), uint16(b.Dy()), uint16(t.at.X), uint16(t.at.Y), t.codec, uint32(len(t.data))}, t.data); err != nil {
 					return err
 				}
 			}
+			if prev == nil {
+				prev = image.NewRGBA(b)
+			}
+			for _, t := range tiles {
+				draw.Draw(prev, t, img, t.Min, draw.Src)
+			}
+			if err := writeMsg(w, tileHdr{W: uint16(b.Dx()), H: uint16(b.Dy()), Codec: codecEnd}, nil); err != nil {
+				return err
+			}
+			sent = true
 		}
-		if err := binary.Write(w, binary.BigEndian, tileHdr{W: uint16(b.Dx()), H: uint16(b.Dy())}); err != nil {
-			return err
+		if sent {
+			if err := w.Flush(); err != nil {
+				return err
+			}
 		}
-		if err := w.Flush(); err != nil {
-			return err
+		if changed {
+			time.Sleep(frameInterval - time.Since(start)) // negative = no sleep
 		}
-		prev = img
-		time.Sleep(frameInterval - time.Since(start)) // negative = no sleep
 	}
 	return nil
+}
+
+func writeMsg(w io.Writer, h tileHdr, payload []byte) error {
+	h.N = uint32(len(payload))
+	if err := binary.Write(w, binary.BigEndian, h); err != nil {
+		return err
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+// changedTiles lists the tiles touched by dirty (nil = everything) whose
+// pixels differ from prev (nil = viewer has nothing yet).
+func changedTiles(img, prev *image.RGBA, dirty []image.Rectangle) []image.Rectangle {
+	b := img.Rect
+	touched := map[image.Point]bool{}
+	if dirty == nil {
+		dirty = []image.Rectangle{b}
+	}
+	for _, d := range dirty {
+		d = d.Intersect(b)
+		for y := d.Min.Y / tileSize * tileSize; y < d.Max.Y; y += tileSize {
+			for x := d.Min.X / tileSize * tileSize; x < d.Max.X; x += tileSize {
+				touched[image.Pt(x, y)] = true
+			}
+		}
+	}
+	var out []image.Rectangle
+	for y := 0; y < b.Dy(); y += tileSize { // row order, so a frame paints top-down
+		for x := 0; x < b.Dx(); x += tileSize {
+			t := tileRect(x, y, b.Dx(), b.Dy())
+			if touched[t.Min] && (prev == nil || !sameTile(img, prev, t)) {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+type encTile struct {
+	at    image.Point
+	codec codec
+	data  []byte
+	err   error
+}
+
+// encodeTiles encodes tiles on all cores, keeping their order.
+func encodeTiles(img *image.RGBA, tiles []image.Rectangle) []encTile {
+	out := make([]encTile, len(tiles))
+	next := make(chan int)
+	var wg sync.WaitGroup
+	for range min(runtime.NumCPU(), len(tiles)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range next {
+				out[i] = encodeTile(img, tiles[i])
+			}
+		}()
+	}
+	for i := range tiles {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+	return out
+}
+
+func encodeTile(img *image.RGBA, t image.Rectangle) encTile {
+	e := encTile{at: t.Min}
+	var buf bytes.Buffer
+	sub := img.SubImage(t).(*image.RGBA)
+	if fewColors(sub) {
+		e.codec = codecFlate
+		fw, err := flate.NewWriter(&buf, flate.BestSpeed)
+		if err != nil {
+			e.err = err
+			return e
+		}
+		for y := t.Min.Y; y < t.Max.Y; y++ {
+			fw.Write(img.Pix[img.PixOffset(t.Min.X, y):img.PixOffset(t.Max.X, y)]) // bytes.Buffer writes cannot fail
+		}
+		e.err = fw.Close()
+	} else {
+		e.codec = codecJPEG
+		e.err = jpeg.Encode(&buf, sub, &jpeg.Options{Quality: tileQuality})
+	}
+	e.data = buf.Bytes()
+	return e
+}
+
+// fewColors reports whether t has at most flateMaxColors distinct colours.
+func fewColors(t *image.RGBA) bool {
+	var seen [flateMaxColors]uint32
+	n, last := 0, uint32(0)
+	for y := t.Rect.Min.Y; y < t.Rect.Max.Y; y++ {
+		row := t.Pix[t.PixOffset(t.Rect.Min.X, y):t.PixOffset(t.Rect.Max.X, y)]
+		px := unsafe.Slice((*uint32)(unsafe.Pointer(unsafe.SliceData(row))), len(row)/4)
+	pixels:
+		for _, p := range px {
+			if n > 0 && p == last { // runs are the common case in UI and text
+				continue
+			}
+			last = p
+			for _, s := range seen[:n] {
+				if s == p {
+					continue pixels
+				}
+			}
+			if n == flateMaxColors {
+				return false
+			}
+			seen[n] = p
+			n++
+		}
+	}
+	return true
+}
+
+// copyBGRA copies rectangle r of a BGRA frame (row pitch in bytes) into dst,
+// swapping to RGBA and forcing opaque alpha. Capturers share it.
+func copyBGRA(dst *image.RGBA, src []byte, pitch int, r image.Rectangle) {
+	r = r.Intersect(dst.Rect)
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		s := src[y*pitch+r.Min.X*4 : y*pitch+r.Max.X*4]
+		d := dst.Pix[dst.PixOffset(r.Min.X, y):dst.PixOffset(r.Max.X, y)]
+		for i := 0; i < len(s); i += 4 {
+			d[i], d[i+1], d[i+2], d[i+3] = s[i+2], s[i+1], s[i], 0xFF
+		}
+	}
 }
 
 func sameTile(a, b *image.RGBA, t image.Rectangle) bool {
@@ -198,7 +380,7 @@ func openScreen(p *peer) {
 
 	events := make(chan remoteEvent, 1024)
 	s := &remoteScreen{events: events}
-	s.img = &canvas.Image{FillMode: canvas.ImageFillContain}
+	s.img = &canvas.Image{FillMode: canvas.ImageFillContain, ScaleMode: canvas.ImageScaleFastest} // GPU scales; Smooth rescales every frame on the CPU
 	s.ExtendBaseWidget(s)
 	var w fyne.Window
 	fyne.DoAndWait(func() {
@@ -233,56 +415,103 @@ type remoteScreen struct {
 	img     *canvas.Image
 	frame   *image.RGBA // UI thread only
 	events  chan remoteEvent
-	pressed bool // a button is down; DragEnd may arrive instead of MouseUp
+	cursor  desktop.Cursor // UI thread only; the host's pointer shape
+	pressed bool           // a button is down; DragEnd may arrive instead of MouseUp
 	button  mouseButton
 	x, y    float64 // last pointer position sent
 }
 
 func (s *remoteScreen) CreateRenderer() fyne.WidgetRenderer { return widget.NewSimpleRenderer(s.img) }
 
-type tile struct {
-	at  image.Point
-	img image.Image
+func (s *remoteScreen) Cursor() desktop.Cursor {
+	if s.cursor == nil {
+		return desktop.DefaultCursor
+	}
+	return s.cursor
 }
 
-// receive decodes tiles off the UI thread and paints each finished frame on it.
+type remoteCursor struct {
+	img image.Image
+	hot image.Point
+}
+
+func (c *remoteCursor) Image() (image.Image, int, int) { return c.img, c.hot.X, c.hot.Y }
+
+type tile struct {
+	hdr  tileHdr
+	data []byte
+	img  image.Image
+	err  error
+}
+
+// receive reads one frame's messages, decodes its tiles on all cores, and
+// paints the frame on the UI thread.
 func (s *remoteScreen) receive(r io.Reader) error {
-	var pending []tile
-	buf := make([]byte, 0, 1<<16)
+	var pending []*tile
 	for {
 		var h tileHdr
 		if err := binary.Read(r, binary.BigEndian, &h); err != nil {
 			return err
 		}
-		if h.N == 0 {
+		if h.N > maxTileBytes {
+			return fmt.Errorf("message of %d bytes", h.N)
+		}
+		data := make([]byte, h.N)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return err
+		}
+		switch h.Codec {
+		case codecJPEG, codecFlate:
+			pending = append(pending, &tile{hdr: h, data: data})
+		case codecCursor:
+			img, err := png.Decode(bytes.NewReader(data))
+			if err != nil {
+				return err
+			}
+			cur := &remoteCursor{img, image.Pt(int(h.X), int(h.Y))}
+			fyne.Do(func() { s.cursor = cur })
+		case codecEnd:
+			var wg sync.WaitGroup
+			for _, t := range pending {
+				wg.Add(1)
+				go func() { defer wg.Done(); t.img, t.err = decodeTile(t.hdr, t.data) }()
+			}
+			wg.Wait()
+			for _, t := range pending {
+				if t.err != nil {
+					return t.err
+				}
+			}
 			batch, size := pending, image.Pt(int(h.W), int(h.H))
 			pending = nil
 			fyne.DoAndWait(func() { s.paint(size, batch) })
-			continue
+		default:
+			return fmt.Errorf("unknown codec %d", h.Codec)
 		}
-		if h.N > maxTileBytes {
-			return fmt.Errorf("tile of %d bytes", h.N)
-		}
-		buf = buf[:0]
-		buf = append(buf, make([]byte, h.N)...)
-		if _, err := io.ReadFull(r, buf); err != nil {
-			return err
-		}
-		img, err := jpeg.Decode(bytes.NewReader(buf))
-		if err != nil {
-			return err
-		}
-		pending = append(pending, tile{image.Pt(int(h.X), int(h.Y)), img})
 	}
 }
 
-func (s *remoteScreen) paint(size image.Point, tiles []tile) {
+func decodeTile(h tileHdr, data []byte) (image.Image, error) {
+	if h.Codec == codecJPEG {
+		return jpeg.Decode(bytes.NewReader(data))
+	}
+	t := tileRect(int(h.X), int(h.Y), int(h.W), int(h.H))
+	img := image.NewRGBA(t)
+	if _, err := io.ReadFull(flate.NewReader(bytes.NewReader(data)), img.Pix); err != nil {
+		return nil, fmt.Errorf("flate tile at %v: %w", t.Min, err)
+	}
+	return img, nil
+}
+
+func (s *remoteScreen) paint(size image.Point, tiles []*tile) {
 	if s.frame == nil || s.frame.Rect.Size() != size {
 		s.frame = image.NewRGBA(image.Rectangle{Max: size})
 		s.img.Image = s.frame
 	}
 	for _, t := range tiles {
-		draw.Draw(s.frame, t.img.Bounds().Sub(t.img.Bounds().Min).Add(t.at), t.img, t.img.Bounds().Min, draw.Src)
+		at := image.Pt(int(t.hdr.X), int(t.hdr.Y))
+		b := t.img.Bounds()
+		draw.Draw(s.frame, b.Sub(b.Min).Add(at), t.img, b.Min, draw.Src)
 	}
 	s.img.Refresh()
 }

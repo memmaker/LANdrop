@@ -54,10 +54,18 @@ Settings › Privacy & Security.
 Select a peer and press **Screen…** to see its primary display in a new window
 and drive it with your mouse and keyboard, like VNC. The peer must allow remote
 control with the same passphrase; its banner shows the session and the
-**Kill switch** ends it. Only changed 128 px tiles are sent (JPEG), on a TCP
-connection of their own. Keys are sent by physical position (US layout), so
-on a Windows peer Cmd is the Windows key, not Ctrl. macOS peers need **Screen
-Recording** and **Accessibility**.
+**Kill switch** ends it.
+
+The peer captures only what changed: ScreenCaptureKit on macOS, DXGI Desktop
+Duplication on Windows 8+ (GDI on Windows 7), so an idle screen costs nothing.
+Changed 128 px tiles go out on a TCP connection of their own, lossless when
+they hold few colours (text, UI), JPEG otherwise. The peer's pointer shape
+becomes your own pointer, so pointing has no lag.
+
+Keys are sent by physical position (US layout), so on a Windows peer Cmd is
+the Windows key, not Ctrl. macOS peers need **Screen Recording** and
+**Accessibility**. A live check of the capture on this machine:
+`LANDROP_LIVE_CAPTURE=1 go test -run Live .`
 
 ## Hotspot mode
 
