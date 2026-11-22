@@ -4,12 +4,21 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 )
 
 // shellCommand runs line through sh.
-func shellCommand(ctx context.Context, line string) *exec.Cmd {
-	return exec.CommandContext(ctx, "sh", "-c", line)
+func shellCommand(ctx context.Context, sh execShell, line string) (*exec.Cmd, error) {
+	if sh != shellDefault && sh != shellSh {
+		return nil, fmt.Errorf("shell %q is not available on this machine (sh)", sh)
+	}
+	return exec.CommandContext(ctx, "sh", "-c", line), nil
+}
+
+// argvCommand runs argv without a shell.
+func argvCommand(ctx context.Context, argv []string) *exec.Cmd {
+	return exec.CommandContext(ctx, argv[0], argv[1:]...)
 }
 
 // revealFile shows path selected in Finder.

@@ -28,10 +28,12 @@ type diskOut struct {
 }
 
 type execIn struct {
-	Peer    string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
-	Line    string `json:"line" jsonschema:"command line, run through the platform shell (sh on macOS, cmd on Windows)"`
-	Dir     string `json:"dir,omitempty" jsonschema:"working directory"`
-	Timeout int    `json:"timeout,omitempty" jsonschema:"timeout in seconds (default 60)"`
+	Peer    string    `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	Line    string    `json:"line,omitempty" jsonschema:"command line, run through shell; passed verbatim"`
+	Shell   execShell `json:"shell,omitempty" jsonschema:"shell for line: default cmd on Windows and sh on macOS; powershell (Windows) is sent base64-encoded, so quotes and pipes inside it are safe"`
+	Argv    []string  `json:"argv,omitempty" jsonschema:"instead of line: program and arguments, run without any shell (no quoting needed)"`
+	Dir     string    `json:"dir,omitempty" jsonschema:"working directory"`
+	Timeout int       `json:"timeout,omitempty" jsonschema:"timeout in seconds (default 60)"`
 }
 
 type launchIn struct {
@@ -222,13 +224,13 @@ func startMCP() {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "exec",
-		Description: "Run a shell command on a peer and return its combined output and exit code. The peer must have remote control enabled and the matching passphrase."},
+		Description: "Run a command on a peer and return its combined output and exit code: line through a shell (cmd parses | & ^ itself; use shell=powershell for PowerShell pipelines) or argv without one. The peer must have remote control enabled and the matching passphrase."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in execIn) (*mcp.CallToolResult, ctrlResp, error) {
 			p, err := findPeer(in.Peer)
 			if err != nil {
 				return nil, ctrlResp{}, err
 			}
-			r, err := callControl(p, "exec", execArgs{Line: in.Line, Dir: in.Dir, Timeout: in.Timeout})
+			r, err := callControl(p, "exec", execArgs{Line: in.Line, Shell: in.Shell, Argv: in.Argv, Dir: in.Dir, Timeout: in.Timeout})
 			return nil, r, err
 		})
 

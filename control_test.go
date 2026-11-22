@@ -158,3 +158,14 @@ func TestMouseInputRejects(t *testing.T) {
 		}
 	}
 }
+
+func TestExecArgvVerbatim(t *testing.T) {
+	const arg = `imagename eq "GRW.exe" | findstr x`
+	r := runExec(execArgs{Argv: []string{"printf", "%s", arg}}, "tester")
+	if !r.OK || r.Out != arg {
+		t.Fatalf("got %+v", r)
+	}
+	if r := runExec(execArgs{Line: "true", Argv: []string{"true"}}, "tester"); r.OK {
+		t.Fatal("line and argv together accepted")
+	}
+}

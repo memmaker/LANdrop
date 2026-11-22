@@ -22,9 +22,42 @@ import (
 )
 
 type execArgs struct {
-	Line    string `json:"line"`              // run through the platform shell
-	Dir     string `json:"dir,omitempty"`     // working directory
-	Timeout int    `json:"timeout,omitempty"` // seconds; 0 => 60
+	Line    string    `json:"line,omitempty"`    // run through Shell
+	Shell   execShell `json:"shell,omitempty"`   // "" = platform default (cmd on Windows, sh on macOS)
+	Argv    []string  `json:"argv,omitempty"`    // instead of Line: run argv[0] with these arguments, no shell
+	Dir     string    `json:"dir,omitempty"`     // working directory
+	Timeout int       `json:"timeout,omitempty"` // seconds; 0 => 60
+}
+
+type execShell string
+
+const (
+	shellDefault    execShell = ""
+	shellCmd        execShell = "cmd"
+	shellPowerShell execShell = "powershell" // Windows: -EncodedCommand, so quotes and pipes pass untouched
+	shellSh         execShell = "sh"
+)
+
+// command builds the process for a: argv directly, or Line through its shell.
+func (a execArgs) command(ctx context.Context) (*exec.Cmd, error) {
+	switch {
+	case len(a.Argv) > 0 && a.Line != "":
+		return nil, fmt.Errorf("give line or argv, not both")
+	case len(a.Argv) > 0:
+		return argvCommand(ctx, a.Argv), nil
+	case a.Line == "":
+		return nil, fmt.Errorf("empty command")
+	}
+	return shellCommand(ctx, a.Shell, a.Line)
+}
+
+// label is the command as shown in status and the log.
+func (a execArgs) label() string {
+	if len(a.Argv) > 0 {
+		b, _ := json.Marshal(a.Argv)
+		return string(b)
+	}
+	return a.Line
 }
 
 type launchArgs struct {
@@ -386,18 +419,18 @@ func sendFile(c net.Conn, reply func(ctrlResp), a getArgs) {
 }
 
 func runExec(a execArgs, from string) ctrlResp {
-	if a.Line == "" {
-		return ctrlResp{Err: "empty command"}
-	}
 	d := time.Duration(a.Timeout) * time.Second
 	if d == 0 {
 		d = 60 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
-	id := registerJob(cancel, jobInfo{From: from, Line: a.Line, Started: time.Now()})
+	cmd, err := a.command(ctx)
+	if err != nil {
+		return ctrlResp{Err: err.Error()}
+	}
+	id := registerJob(cancel, jobInfo{From: from, Line: a.label(), Started: time.Now()})
 	defer unregisterJob(id)
-	cmd := shellCommand(ctx, a.Line)
 	cmd.Dir = a.Dir
 	out, err := cmd.CombinedOutput()
 	r := ctrlResp{OK: err == nil, Out: string(out)}
