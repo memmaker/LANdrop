@@ -166,6 +166,13 @@ type ctrlResp struct {
 	Code int    `json:"code"`
 	N    int64  `json:"n,omitempty"`    // byte count, for put/get
 	Sent int64  `json:"sent,omitempty"` // file bytes that crossed the network (delta copy)
+	// Folder sync: files copied (N is their total size) and entries removed.
+	Files   int `json:"files,omitempty"`
+	Removed int `json:"removed,omitempty"`
+	// For list: whether the path exists, is a folder, and the tree below it.
+	Exists  bool        `json:"exists,omitempty"`
+	IsDir   bool        `json:"is_dir,omitempty"`
+	Entries []treeEntry `json:"entries,omitempty"`
 	// Delta: this side speaks delta copy for the put/get in progress; Sums are
 	// its block sums for a put.
 	Delta bool     `json:"delta,omitempty"`
@@ -326,6 +333,23 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 		var a getArgs
 		json.Unmarshal(h.Data, &a)
 		sendFile(c, reply, a)
+	case "list":
+		var a listArgs
+		json.Unmarshal(h.Data, &a)
+		exists, isDir, entries, err := listTree(a.Path)
+		if err != nil {
+			reply(ctrlResp{Err: err.Error()})
+			return
+		}
+		reply(ctrlResp{OK: true, Exists: exists, IsDir: isDir, Entries: entries})
+	case "tree":
+		var a treeArgs
+		json.Unmarshal(h.Data, &a)
+		if err := editTree(a); err != nil {
+			reply(ctrlResp{Err: err.Error()})
+			return
+		}
+		reply(ctrlResp{OK: true})
 	default:
 		reply(ctrlResp{Err: "unknown op: " + h.Op})
 	}

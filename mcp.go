@@ -4,6 +4,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -74,15 +75,17 @@ type updateIn struct {
 }
 
 type putIn struct {
-	Peer   string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
-	Local  string `json:"local" jsonschema:"source file path on this (gateway) machine"`
-	Remote string `json:"remote" jsonschema:"destination file path on the peer (~ allowed)"`
+	Peer   string   `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	Local  string   `json:"local" jsonschema:"source file or folder on this (gateway) machine"`
+	Remote string   `json:"remote" jsonschema:"destination file or folder path on the peer (~ allowed)"`
+	Mode   syncMode `json:"mode,omitempty" jsonschema:"for a folder: additive (default) creates and updates, never removes; mirror also removes what the source lacks, leaving an exact copy"`
 }
 
 type getIn struct {
-	Peer   string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
-	Remote string `json:"remote" jsonschema:"source file path on the peer (~ allowed)"`
-	Local  string `json:"local" jsonschema:"destination file path on this (gateway) machine"`
+	Peer   string   `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	Remote string   `json:"remote" jsonschema:"source file or folder on the peer (~ allowed)"`
+	Local  string   `json:"local" jsonschema:"destination file or folder path on this (gateway) machine"`
+	Mode   syncMode `json:"mode,omitempty" jsonschema:"for a folder: additive (default) creates and updates, never removes; mirror also removes what the source lacks, leaving an exact copy"`
 }
 
 type statusIn struct {
@@ -303,11 +306,15 @@ func startMCP() {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "put_file",
-		Description: "Copy a file from this machine to a peer at an explicit destination path. Delta copy: only 1 MiB blocks that differ from the file already there are sent, and it is patched in place; re-running after an interruption resumes. n is the file size, sent the bytes that crossed the network."},
+		Description: "Copy a file or a whole folder from this machine to a peer at an explicit destination path. Delta copy: only 1 MiB blocks that differ from what is already there are sent, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything on the peer, mode mirror makes the peer folder an exact copy. Reply: n = bytes of the source, sent = bytes that crossed the network, files = files checked, removed = entries deleted (mirror). Symlinks are skipped."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in putIn) (*mcp.CallToolResult, ctrlResp, error) {
 			p, err := findPeer(in.Peer)
 			if err != nil {
 				return nil, ctrlResp{}, err
+			}
+			if st, err := os.Stat(in.Local); err == nil && st.IsDir() {
+				r, err := pushDir(p, in.Local, in.Remote, cmp.Or(in.Mode, syncAdditive))
+				return nil, r, err
 			}
 			r, err := putFile(p, "put", in.Local, in.Remote)
 			return nil, r, err
@@ -325,11 +332,16 @@ func startMCP() {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "get_file",
-		Description: "Copy a file from a peer to an explicit destination path on this machine. Delta copy: only blocks that differ from the local file are fetched and it is patched in place; re-running after an interruption resumes. n is the file size, sent the bytes that crossed the network."},
+		Description: "Copy a file or a whole folder from a peer to an explicit destination path on this machine. Delta copy: only blocks that differ from the local copy are fetched, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything here, mode mirror makes the local folder an exact copy. Reply: n = bytes of the source, sent = bytes that crossed the network, files = files checked, removed = entries deleted (mirror). Symlinks are skipped."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in getIn) (*mcp.CallToolResult, ctrlResp, error) {
 			p, err := findPeer(in.Peer)
 			if err != nil {
 				return nil, ctrlResp{}, err
+			}
+			l, err := callControl(p, "list", listArgs{Path: in.Remote})
+			if err == nil && l.OK && l.IsDir {
+				r, err := pullDir(p, in.Remote, in.Local, cmp.Or(in.Mode, syncAdditive), l.Entries)
+				return nil, r, err
 			}
 			r, err := getFile(p, in.Remote, in.Local)
 			return nil, r, err
