@@ -305,11 +305,15 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 		json.Unmarshal(h.Data, &a)
 		reply(ctrlResp{OK: true, Log: lastLog(a.Lines)})
 	case string(opPushFiles):
+		var a sessionArgs
+		json.Unmarshal(h.Data, &a)
 		reply(ctrlResp{OK: true}) // session open; files follow
-		serveIncoming(c, r, h.From)
+		serveIncoming(c, r, a, h.From)
 	case string(opPullFiles):
+		var a sessionArgs
+		json.Unmarshal(h.Data, &a)
 		reply(ctrlResp{OK: true})
-		serveOutgoing(c, r, h.From)
+		serveOutgoing(c, r, a, h.From)
 	case "update":
 		var a updateArgs
 		json.Unmarshal(h.Data, &a)

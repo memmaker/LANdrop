@@ -7,6 +7,9 @@
 //	then one delta copy (delta.go), the receiver of the file hashing
 //	pushfiles only: peer → client: frame fileDone
 //
+// The op's data is a sessionArgs: all sessions of one push/pull share its ID,
+// and the peer shows them as one progress row and one log line for the root.
+//
 // A frame is a uint32 length and that much JSON. The client closes the
 // connection when it has no more files. The receiver sets each file's mtime
 // to the source's, so the next sync's quick check (syncPlan) skips it.
@@ -42,6 +45,69 @@ const (
 )
 
 const maxFrame = 1 << 20
+
+type sessionArgs struct {
+	ID     string `json:"id"`     // one push/pull
+	Root   string `json:"root"`   // the file or folder on the peer
+	Folder bool   `json:"folder"` // Root is a folder
+	Size   int64  `json:"size"`   // bytes to copy, all files
+}
+
+// peerSync is the peer side of one push/pull, shared by its sessions.
+type peerSync struct {
+	pr   *progress
+	refs int
+	sent int64 // file bytes that crossed the network
+	path string
+	size int64
+	err  bool
+}
+
+var (
+	peerSyncMu sync.Mutex
+	peerSyncs  = map[string]*peerSync{}
+)
+
+// joinSync attaches session c to its push/pull's row, creating it first.
+func joinSync(c net.Conn, a sessionArgs, dir direction, peer string) *peerSync {
+	key := peer + "/" + a.ID
+	peerSyncMu.Lock()
+	defer peerSyncMu.Unlock()
+	ps := peerSyncs[key]
+	if ps == nil {
+		path := filepath.Clean(expandHome(a.Root))
+		name := leaf(path)
+		if a.Folder {
+			name += "/"
+		}
+		ps = &peerSync{pr: newProgress(nil, nil, dir, name, path, peer, 0, a.Size), path: path, size: a.Size}
+		peerSyncs[key] = ps
+	}
+	ps.refs++
+	ps.pr.addConn(c)
+	return ps
+}
+
+// leaveSync detaches session c; the last one ends the row and logs.
+func leaveSync(c net.Conn, a sessionArgs, peer string, ps *peerSync, sent int64, failed bool, verb, dir string) {
+	ps.pr.removeConn(c)
+	peerSyncMu.Lock()
+	ps.sent += sent
+	ps.err = ps.err || failed
+	ps.refs--
+	last := ps.refs == 0
+	if last {
+		delete(peerSyncs, peer+"/"+a.ID)
+	}
+	peerSyncMu.Unlock()
+	if !last {
+		return
+	}
+	ps.pr.done()
+	if !ps.err {
+		logCopied(verb, ps.path, dir, peer, ps.size, ps.sent)
+	}
+}
 
 type fileReq struct {
 	Path  string `json:"path"`            // on the peer
@@ -115,51 +181,61 @@ func recvInto(r io.Reader, w io.Writer, path string, size, mtime int64, pr *prog
 }
 
 // serveIncoming is the peer side of "pushfiles".
-func serveIncoming(c net.Conn, r *bufio.Reader, from string) {
+func serveIncoming(c net.Conn, r *bufio.Reader, a sessionArgs, from string) {
+	ps := joinSync(c, a, receiving, from)
+	var sent int64
+	failed := false
+	defer func() { leaveSync(c, a, from, ps, sent, failed, "received ", " from ") }()
 	for {
 		var q fileReq
 		if err := readFrame(r, &q); err != nil {
-			return // client done (EOF) or gone
-		}
-		path := expandHome(q.Path)
-		pr := newProgress(nil, c, receiving, filepath.Base(path), path, from, 0, q.Size)
-		if err := writeFrame(c, fileAck{}); err != nil {
-			pr.done()
+			failed = err != io.EOF
 			return
 		}
-		n, err := recvInto(r, c, path, q.Size, q.Mtime, pr)
-		pr.done()
+		if err := writeFrame(c, fileAck{}); err != nil {
+			failed = true
+			return
+		}
+		n, err := recvInto(r, c, expandHome(q.Path), q.Size, q.Mtime, ps.pr)
+		sent += n
 		d := fileDone{Sent: n}
 		if err != nil {
-			d.Err = err.Error()
-		} else {
-			logCopied("received ", path, " from ", from, q.Size, n)
+			d.Err, failed = err.Error(), true
 		}
 		if writeFrame(c, d) != nil || err != nil {
+			failed = true
 			return
 		}
 	}
 }
 
 // serveOutgoing is the peer side of "pullfiles".
-func serveOutgoing(c net.Conn, r *bufio.Reader, to string) {
+func serveOutgoing(c net.Conn, r *bufio.Reader, a sessionArgs, to string) {
+	ps := joinSync(c, a, sending, to)
+	var sent int64
+	failed := false
+	defer func() { leaveSync(c, a, to, ps, sent, failed, "sent ", " to ") }()
 	for {
 		var q fileReq
 		if err := readFrame(r, &q); err != nil {
+			failed = err != io.EOF
 			return
 		}
-		if !sendOne(c, r, expandHome(q.Path), to) {
+		n, err := sendOne(c, r, expandHome(q.Path), ps.pr)
+		sent += n
+		if err != nil {
+			failed = true
 			return
 		}
 	}
 }
 
-// sendOne acks and delta-sends one file; false ends the session.
-func sendOne(c net.Conn, r io.Reader, path, to string) bool {
+// sendOne acks and delta-sends one file.
+func sendOne(c net.Conn, r io.Reader, path string, pr *progress) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		writeFrame(c, fileAck{Err: err.Error()})
-		return false
+		return 0, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
@@ -168,19 +244,12 @@ func sendOne(c net.Conn, r io.Reader, path, to string) bool {
 	}
 	if err != nil {
 		writeFrame(c, fileAck{Err: err.Error()})
-		return false
+		return 0, err
 	}
-	if writeFrame(c, fileAck{Size: st.Size(), Mtime: st.ModTime().UnixNano()}) != nil {
-		return false
+	if err := writeFrame(c, fileAck{Size: st.Size(), Mtime: st.ModTime().UnixNano()}); err != nil {
+		return 0, err
 	}
-	pr := newProgress(nil, c, sending, filepath.Base(path), path, to, 0, st.Size())
-	defer pr.done()
-	n, err := deltaSend(r, c, f, st.Size(), pr)
-	if err != nil {
-		return false
-	}
-	logCopied("sent ", path, " to ", to, st.Size(), n)
-	return true
+	return deltaSend(r, c, f, st.Size(), pr)
 }
 
 // fileJob is one file of a push/pull: Local here, Remote on the peer.
@@ -191,7 +260,7 @@ type fileJob struct {
 
 // copyFiles runs jobs over up to conns sessions with p, all counting
 // into pr. It stops at the first error and returns the bytes sent.
-func copyFiles(p *peer, op sessionOp, jobs []fileJob, conns int, pr *progress) (int64, error) {
+func copyFiles(p *peer, op sessionOp, a sessionArgs, jobs []fileJob, conns int, pr *progress) (int64, error) {
 	queue := make(chan fileJob, len(jobs))
 	for _, j := range jobs {
 		queue <- j
@@ -206,7 +275,7 @@ func copyFiles(p *peer, op sessionOp, jobs []fileJob, conns int, pr *progress) (
 	)
 	for range min(conns, len(jobs)) {
 		wg.Go(func() {
-			err := runSession(p, op, queue, pr, &sent, &failed)
+			err := runSession(p, op, a, queue, pr, &sent, &failed)
 			if err != nil {
 				failed.Store(true)
 				mu.Lock()
@@ -225,7 +294,7 @@ func copyFiles(p *peer, op sessionOp, jobs []fileJob, conns int, pr *progress) (
 }
 
 // runSession opens one session and copies files from queue until it is empty.
-func runSession(p *peer, op sessionOp, queue <-chan fileJob, pr *progress, sent *atomic.Int64, failed *atomic.Bool) error {
+func runSession(p *peer, op sessionOp, a sessionArgs, queue <-chan fileJob, pr *progress, sent *atomic.Int64, failed *atomic.Bool) error {
 	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
 	if err != nil {
 		return err
@@ -233,7 +302,11 @@ func runSession(p *peer, op sessionOp, queue <-chan fileJob, pr *progress, sent 
 	defer c.Close()
 	pr.addConn(c)
 	defer pr.removeConn(c)
-	h := header{Type: "control", From: myName(), Op: string(op), Pass: remotePass()}
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	h := header{Type: "control", From: myName(), Op: string(op), Pass: remotePass(), Data: raw}
 	if err := json.NewEncoder(c).Encode(h); err != nil {
 		return err
 	}

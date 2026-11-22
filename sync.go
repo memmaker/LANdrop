@@ -11,6 +11,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -301,7 +302,7 @@ func syncTree(p *peer, local, remote string, isDir bool, src, dst []scanEntry, o
 	}
 	pr := newProgress(nil, nil, dir, name, local, p.Name, 0, total)
 	defer pr.done()
-	out.Sent, err = copyFiles(p, op, jobs, o.Conns, pr)
+	out.Sent, err = copyFiles(p, op, sessionArgs{ID: rand.Text(), Root: remote, Folder: isDir, Size: total}, jobs, o.Conns, pr)
 	if err != nil {
 		return ctrlResp{}, err
 	}
