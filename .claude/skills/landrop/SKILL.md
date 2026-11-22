@@ -1,0 +1,73 @@
+---
+name: landrop
+description: Drive and deploy LANdrop across the LAN through its MCP server (http://127.0.0.1:7788) - list peers, run commands, copy files, check which build runs where, and upgrade LANdrop on this Mac or on remote peers (self-update). Use for "deploy/update LANdrop", "which version runs on X", "run X on <peer>", or any remote task on a LANdrop machine.
+---
+
+# LANdrop operations
+
+LANdrop's running app serves MCP on `http://127.0.0.1:7788` (localhost only).
+A peer obeys control requests only with **Allow Remote Control** on and the
+same **passphrase** as this machine. Peers: `list_peers`; the id is
+`HOST-<pid>` and changes on every restart, so address peers by **name**
+(e.g. `Zephyr`) unless two instances briefly overlap after a restart.
+
+## Tools
+
+`list_peers`, `status` (incl. `build`), `log`, `exec`, `launch_app`,
+`screenshot`, `send_input`, `put_file`, `get_file`, `send_file`, `hotspot`,
+`disk_free`, `update_peer`.
+
+## Which build runs where
+
+`status` (no peer = this machine, or `{"peer": "<name>"}`) returns
+`build`: `<git commit> <commit time>`, plus ` dirty` if built from a tree with
+uncommitted changes. Compare with `git log --oneline -1`. The gateway (this
+Mac) must itself run a build that knows the `build` field, or the field is
+dropped when it relays a peer's status.
+
+## Building release binaries
+
+Build from a clean worktree of the commit, so the build id is not `dirty`:
+
+```bash
+git worktree add --detach /tmp/lw HEAD && cd /tmp/lw
+go build -ldflags "-s -w" -o dist/landrop .                                   # macOS arm64
+GOOS=windows GOARCH=amd64 CGO_ENABLED=1 CC=x86_64-w64-mingw32-gcc \
+  go build -ldflags "-H windowsgui -s -w" -o dist/landrop.exe .               # Windows (slow: cgo)
+```
+
+The app ID is fixed in code (`appID` in main.go = FyneApp.toml ID), so plain
+`go build` binaries keep their preferences (name, passphrase, remote toggle).
+Never remove that: a binary with another ID starts with remote control off and
+an empty passphrase, and a remote peer is then unreachable.
+
+## Deploying
+
+**This Mac** (`/Applications/LANdrop.app`): quit LANdrop, copy `dist/landrop`
+to `LANdrop.app/Contents/MacOS/landrop`, `codesign --force --sign -
+/Applications/LANdrop.app`, `open /Applications/LANdrop.app`. Each new
+unsigned binary loses Screen Recording/Accessibility on macOS.
+
+**A peer** (Windows or Mac): `update_peer {"peer": "<name>", "local": "<path
+to binary for the peer's OS>"}`. The peer verifies the binary, swaps it (old
+kept as `<exe>.old` until the new one starts), restarts and reappears under a
+new id within ~5 s. Then check `status` → `build`. Equivalent without MCP:
+send a file named `landrop.exe` / `landrop` to the peer (passphrase gated).
+
+**A peer too old for `update_peer`**: `put_file` the new exe next to the old
+one, `put_file` a PowerShell script, start it detached so it survives LANdrop
+being killed:
+`powershell -NoProfile -Command "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File C:\path\deploy.ps1'"`.
+The script: sleep 2 s, `Stop-Process` landrop, then **rename** the running exe
+away and the new one into place (rename works while the file is still locked;
+`Move-Item -Force`/`Copy-Item` over it fail on Windows PowerShell 5.1), roll
+back on error, and always `Start-Process` the exe again so the peer comes back.
+
+## Gotchas
+
+- `exec` on Windows goes through `cmd /s /c "<line>"`; pass JSON from a
+  heredoc so shell quoting does not eat PowerShell's single quotes.
+- Screen sharing sends nothing while the remote screen is still; a probe
+  must treat a read timeout as "no change", not as failure.
+- Find a Windows peer's LANdrop port:
+  `Get-NetTCPConnection -State Listen -OwningProcess (Get-Process landrop).Id`.
