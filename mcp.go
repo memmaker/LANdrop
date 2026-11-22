@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -29,7 +31,7 @@ type diskOut struct {
 }
 
 type execIn struct {
-	Peer    string    `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	targetIn
 	Line    string    `json:"line,omitempty" jsonschema:"command line, run through shell; passed verbatim"`
 	Shell   execShell `json:"shell,omitempty" jsonschema:"shell for line. Windows: cmd (default), powershell, pwsh. macOS: sh (default), zsh, bash, pwsh. PowerShell runs line as a script file, so quotes, pipes and multiple lines are safe"`
 	Argv    []string  `json:"argv,omitempty" jsonschema:"instead of line: program and arguments, run without any shell (no quoting needed)"`
@@ -38,18 +40,18 @@ type execIn struct {
 }
 
 type launchIn struct {
-	Peer string   `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	targetIn
 	App  string   `json:"app" jsonschema:"application to open (name or path)"`
 	Args []string `json:"args,omitempty" jsonschema:"arguments passed to the application"`
 }
 
 type screenshotIn struct {
-	Peer    string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
-	Display int    `json:"display,omitempty" jsonschema:"display index, 0 = primary"`
+	targetIn
+	Display int `json:"display,omitempty" jsonschema:"display index, 0 = primary"`
 }
 
 type inputIn struct {
-	Peer   string      `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	targetIn
 	Text   string      `json:"text,omitempty" jsonschema:"literal text to type"`
 	Key    string      `json:"key,omitempty" jsonschema:"one key or chord, e.g. enter, tab, cmd+c, ctrl+shift+t"`
 	Mouse  mouseAction `json:"mouse,omitempty" jsonschema:"mouse action, done before text/key: move, click, double, down, up (down, move..., up = drag), scroll"`
@@ -61,28 +63,28 @@ type inputIn struct {
 }
 
 type clipIn struct {
-	Peer string  `json:"peer,omitempty" jsonschema:"peer id or display name; empty = this machine"`
+	localTargetIn
 	Text *string `json:"text,omitempty" jsonschema:"if given, set the clipboard to this text first"`
 }
 
 type peerIn struct {
-	Peer string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	targetIn
 }
 
 type updateIn struct {
-	Peer  string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	targetIn
 	Local string `json:"local" jsonschema:"path on this (gateway) machine of the new LANdrop binary for the peer's OS"`
 }
 
 type putIn struct {
-	Peer   string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	targetIn
 	Local  string `json:"local" jsonschema:"source file or folder on this (gateway) machine"`
 	Remote string `json:"remote" jsonschema:"destination file or folder path on the peer (~ allowed)"`
 	syncIn
 }
 
 type getIn struct {
-	Peer   string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	targetIn
 	Remote string `json:"remote" jsonschema:"source file or folder on the peer (~ allowed)"`
 	Local  string `json:"local" jsonschema:"destination file or folder path on this (gateway) machine"`
 	syncIn
@@ -100,12 +102,12 @@ func (in syncIn) opts() syncOpts {
 }
 
 type statusIn struct {
-	Peer string `json:"peer,omitempty" jsonschema:"peer id or display name, from list_peers; empty = this (gateway) machine"`
+	localTargetIn
 }
 
 type logIn struct {
-	Peer  string `json:"peer,omitempty" jsonschema:"peer id or display name, from list_peers; empty = this (gateway) machine"`
-	Lines int    `json:"lines,omitempty" jsonschema:"newest n lines (default 50, 0 = default)"`
+	localTargetIn
+	Lines int `json:"lines,omitempty" jsonschema:"newest n lines (default 50, 0 = default)"`
 }
 
 type logOut struct {
@@ -118,8 +120,115 @@ type hotspotIn struct {
 }
 
 type sendIn struct {
-	Peer  string `json:"peer" jsonschema:"peer id or display name, from list_peers"`
+	targetIn
 	Local string `json:"local" jsonschema:"file path on this (gateway) machine"`
+}
+
+// defaultLogLines is how many log lines the log tool returns when not told.
+const defaultLogLines = 50
+
+// targetIn names the peers a tool acts on; one peer is a list of one.
+type targetIn struct {
+	Peers []string `json:"peers" jsonschema:"peer ids or display names from list_peers; the tool runs on each in parallel and replies with one result per peer, in this order"`
+}
+
+// localTargetIn is targetIn for tools that can also act on this machine.
+type localTargetIn struct {
+	Peers []string `json:"peers,omitempty" jsonschema:"peer ids or display names from list_peers, and/or this machine's own name; the tool runs on each in parallel and replies with one result per machine, in this order. Empty = this (gateway) machine only"`
+}
+
+type targeted interface{ targetList() targetIn }
+
+func (t targetIn) targetList() targetIn { return t }
+
+// targetList of a localTargetIn: empty means this machine, named as such.
+func (t localTargetIn) targetList() targetIn {
+	if len(t.Peers) == 0 {
+		return targetIn{Peers: []string{myName()}}
+	}
+	return targetIn(t)
+}
+
+// peerResult is one machine's outcome: Result on success, Error otherwise.
+type peerResult[T any] struct {
+	Peer   string `json:"peer"`
+	Result *T     `json:"result,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+type peersOut[T any] struct {
+	Results []peerResult[T] `json:"results"`
+}
+
+// resolveTargets looks up every named machine; a nil entry is this machine.
+// One unknown name fails the whole call before anything runs.
+func resolveTargets(t targetIn) ([]*peer, error) {
+	if len(t.Peers) == 0 {
+		return nil, fmt.Errorf("peers: name at least one peer")
+	}
+	out := make([]*peer, 0, len(t.Peers))
+	for _, n := range t.Peers {
+		if isSelf(n) {
+			out = append(out, nil)
+			continue
+		}
+		p, err := findPeer(n)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func isSelf(n string) bool { mu.Lock(); defer mu.Unlock(); return n == self.ID || n == self.Name }
+
+// fanOut runs f on every target at once; results keep the targets' order.
+func fanOut[T any](targets []*peer, f func(*peer) (T, error)) peersOut[T] {
+	res := make([]peerResult[T], len(targets))
+	var wg sync.WaitGroup
+	for i, p := range targets {
+		wg.Go(func() {
+			res[i].Peer = myName()
+			if p != nil {
+				res[i].Peer = p.Name
+			}
+			r, err := f(p)
+			if err != nil {
+				res[i].Error = err.Error()
+				return
+			}
+			res[i].Result = &r
+		})
+	}
+	wg.Wait()
+	return peersOut[T]{Results: res}
+}
+
+// addPeersTool registers a tool that runs f on each target machine. f gets a
+// nil peer for this machine, which only localTargetIn tools can name.
+func addPeersTool[In targeted, T any](s *mcp.Server, t *mcp.Tool, f func(In, *peer) (T, error)) {
+	mcp.AddTool(s, t, func(_ context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, peersOut[T], error) {
+		targets, err := resolveTargets(in.targetList())
+		if err != nil {
+			return nil, peersOut[T]{}, err
+		}
+		if _, local := any(in).(interface{ localOK() }); !local && slices.Contains(targets, nil) {
+			return nil, peersOut[T]{}, fmt.Errorf("peers: this tool acts on remote peers only, not on this machine")
+		}
+		return nil, fanOut(targets, func(p *peer) (T, error) { return f(in, p) }), nil
+	})
+}
+
+func (localTargetIn) localOK() {}
+
+// okControl is callControl with a refused request (ok=false) turned into an error.
+func okControl(p *peer, cmd string, args any) (ctrlResp, error) {
+	r, err := callControl(p, cmd, args)
+	if err == nil && !r.OK {
+		err = fmt.Errorf("%s", r.Err)
+	}
+	return r, err
 }
 
 type listOut struct {
@@ -131,6 +240,30 @@ type listOut struct {
 const mcpBindTries = 30
 
 func startMCP() {
+	s := newMCPServer()
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	// After a self-update the previous instance may still hold the port for a
+	// moment, so keep trying before giving up.
+	var ln net.Listener
+	var err error
+	for range mcpBindTries {
+		if ln, err = net.Listen("tcp", mcpAddr); err == nil {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if err != nil {
+		appendLog("MCP server error: " + err.Error())
+		return
+	}
+	appendLog("MCP server on http://" + mcpAddr + " (localhost only)")
+	if err := http.Serve(ln, handler); err != nil {
+		appendLog("MCP server error: " + err.Error())
+	}
+}
+
+// newMCPServer builds the MCP server with every tool registered.
+func newMCPServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "landrop", Version: "0.1.0"}, nil)
 
 	mcp.AddTool(s, &mcp.Tool{Name: "list_peers",
@@ -143,65 +276,45 @@ func startMCP() {
 			return nil, out, nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "status",
-		Description: "Report what a machine is doing right now: running file transfers with progress (drops, push and pull; a folder is one transfer), running exec jobs, the Wi-Fi mode (router, hotspot-host, hotspot-client), whether remote control is on, and the LANdrop build (git commit and time, marked dirty if built from uncommitted changes). Without a peer it reports this machine."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in statusIn) (*mcp.CallToolResult, status, error) {
-			if in.Peer == "" {
-				return nil, snapshot(), nil
+	addPeersTool(s, &mcp.Tool{Name: "status",
+		Description: "Report what a machine is doing right now: running file transfers with progress (drops, push and pull; a folder is one transfer), running exec jobs, the Wi-Fi mode (router, hotspot-host, hotspot-client), whether remote control is on, and the LANdrop build (git commit and time, marked dirty if built from uncommitted changes)."},
+		func(_ statusIn, p *peer) (status, error) {
+			if p == nil {
+				return snapshot(), nil
 			}
-			p, err := findPeer(in.Peer)
+			r, err := okControl(p, "status", struct{}{})
 			if err != nil {
-				return nil, status{}, err
+				return status{}, err
 			}
-			r, err := callControl(p, "status", struct{}{})
-			if err != nil {
-				return nil, status{}, err
-			}
-			if !r.OK {
-				return nil, status{}, fmt.Errorf("%s", r.Err)
-			}
-			return nil, *r.Stat, nil
+			return *r.Stat, nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "disk_free",
-		Description: "Report the free disk space where a machine's received files land (its Downloads folder). Without a peer it reports this machine."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in statusIn) (*mcp.CallToolResult, diskOut, error) {
-			if in.Peer == "" {
+	addPeersTool(s, &mcp.Tool{Name: "disk_free",
+		Description: "Report the free disk space where a machine's received files land (its Downloads folder)."},
+		func(_ statusIn, p *peer) (diskOut, error) {
+			if p == nil {
 				free, err := freeBytes(downloadsDir())
-				return nil, diskOut{Free: free}, err
-			}
-			p, err := findPeer(in.Peer)
-			if err != nil {
-				return nil, diskOut{}, err
+				return diskOut{Free: free}, err
 			}
 			free, err := peerFree(p)
-			return nil, diskOut{Free: free}, err
+			return diskOut{Free: free}, err
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "log",
-		Description: "Read the newest lines of a machine's LANdrop log (the text in its window), oldest first. Without a peer it reads this machine's log."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in logIn) (*mcp.CallToolResult, logOut, error) {
-			if in.Lines <= 0 {
-				in.Lines = 50
+	addPeersTool(s, &mcp.Tool{Name: "log",
+		Description: "Read the newest lines of a machine's LANdrop log (the text in its window), oldest first."},
+		func(in logIn, p *peer) (logOut, error) {
+			n := cmp.Or(max(in.Lines, 0), defaultLogLines)
+			if p == nil {
+				return logOut{Lines: lastLog(n)}, nil
 			}
-			if in.Peer == "" {
-				return nil, logOut{Lines: lastLog(in.Lines)}, nil
-			}
-			p, err := findPeer(in.Peer)
+			r, err := okControl(p, "log", logArgs{Lines: n})
 			if err != nil {
-				return nil, logOut{}, err
-			}
-			r, err := callControl(p, "log", logArgs{Lines: in.Lines})
-			if err != nil {
-				return nil, logOut{}, err
-			}
-			if !r.OK {
-				return nil, logOut{}, fmt.Errorf("%s", r.Err)
+				return logOut{}, err
 			}
 			if r.Log == nil {
 				r.Log = []string{}
 			}
-			return nil, logOut{Lines: r.Log}, nil
+			return logOut{Lines: r.Log}, nil
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "hotspot",
@@ -223,149 +336,97 @@ func startMCP() {
 			return nil, snapshot(), nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "send_file",
+	addPeersTool(s, &mcp.Tool{Name: "send_file",
 		Description: "Send a file to a peer's Downloads folder, like dropping it on the window: resumable by delta copy (only missing or changed blocks are sent), and it survives a Wi-Fi mode switch. Returns at once; poll status for progress."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in sendIn) (*mcp.CallToolResult, status, error) {
-			p, err := findPeer(in.Peer)
-			if err != nil {
-				return nil, status{}, err
-			}
+		func(in sendIn, p *peer) (status, error) {
 			if st, err := os.Stat(in.Local); err != nil || !st.Mode().IsRegular() {
-				return nil, status{}, fmt.Errorf("not a regular file: %s", in.Local)
+				return status{}, fmt.Errorf("not a regular file: %s", in.Local)
 			}
 			go sendPath(p, in.Local, filepath.Base(in.Local), time.Now().Format(xferLayout))
-			return nil, snapshot(), nil
+			return snapshot(), nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "exec",
+	addPeersTool(s, &mcp.Tool{Name: "exec",
 		Description: "Run a command on a peer and return its combined output and exit code: line through a shell (cmd parses | & ^ itself; use shell=powershell for PowerShell pipelines) or argv without one. The peer must have remote control enabled and the matching passphrase."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in execIn) (*mcp.CallToolResult, ctrlResp, error) {
-			p, err := findPeer(in.Peer)
-			if err != nil {
-				return nil, ctrlResp{}, err
-			}
-			r, err := callControl(p, "exec", execArgs{Line: in.Line, Shell: in.Shell, Argv: in.Argv, Dir: in.Dir, Timeout: in.Timeout})
-			return nil, r, err
+		func(in execIn, p *peer) (ctrlResp, error) {
+			return callControl(p, "exec", execArgs{Line: in.Line, Shell: in.Shell, Argv: in.Argv, Dir: in.Dir, Timeout: in.Timeout})
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "launch_app",
+	addPeersTool(s, &mcp.Tool{Name: "launch_app",
 		Description: "Open a desktop application on a peer."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in launchIn) (*mcp.CallToolResult, ctrlResp, error) {
-			p, err := findPeer(in.Peer)
-			if err != nil {
-				return nil, ctrlResp{}, err
-			}
-			r, err := callControl(p, "launch", launchArgs{App: in.App, Args: in.Args})
-			return nil, r, err
+		func(in launchIn, p *peer) (ctrlResp, error) {
+			return callControl(p, "launch", launchArgs{App: in.App, Args: in.Args})
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "screenshot",
-		Description: "Capture a peer's screen and return it as a PNG image. On macOS the peer needs the Screen Recording permission."},
+		Description: "Capture a peer's screen and return it as a PNG image. On macOS the peer needs the Screen Recording permission." + " One text item naming the peer precedes each image (or carries its error)."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in screenshotIn) (*mcp.CallToolResult, struct{}, error) {
-			p, err := findPeer(in.Peer)
+			targets, err := resolveTargets(in.targetIn)
 			if err != nil {
 				return nil, struct{}{}, err
 			}
-			r, err := callControl(p, "screenshot", screenshotArgs{Display: in.Display})
-			if err != nil {
-				return nil, struct{}{}, err
+			shots := fanOut(targets, func(p *peer) ([]byte, error) {
+				r, err := okControl(p, "screenshot", screenshotArgs{Display: in.Display})
+				return r.Img, err
+			})
+			res := &mcp.CallToolResult{}
+			for _, sh := range shots.Results {
+				if sh.Error != "" {
+					res.Content = append(res.Content, &mcp.TextContent{Text: sh.Peer + ": " + sh.Error})
+					continue
+				}
+				res.Content = append(res.Content, &mcp.TextContent{Text: sh.Peer}, &mcp.ImageContent{Data: *sh.Result, MIMEType: "image/png"})
 			}
-			if !r.OK {
-				return nil, struct{}{}, fmt.Errorf("%s", r.Err)
-			}
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: r.Img, MIMEType: "image/png"}}}, struct{}{}, nil
+			return res, struct{}{}, nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "send_input",
+	addPeersTool(s, &mcp.Tool{Name: "send_input",
 		Description: "Control a peer's mouse and keyboard: a mouse action at a position (move, click, double-click, button down/up for drags, scroll), then text to type and/or a key/chord. Positions are fractions 0..1 of the primary display, so a screenshot pixel (px, py) is x = px/width, y = py/height. On macOS the peer needs the Accessibility permission; on Windows LANdrop may need to run elevated."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in inputIn) (*mcp.CallToolResult, ctrlResp, error) {
-			p, err := findPeer(in.Peer)
-			if err != nil {
-				return nil, ctrlResp{}, err
-			}
-			r, err := callControl(p, "input", inputArgs{Text: in.Text, Key: in.Key, Mouse: in.Mouse, X: in.X, Y: in.Y, Button: in.Button, DX: in.DX, DY: in.DY})
-			return nil, r, err
+		func(in inputIn, p *peer) (ctrlResp, error) {
+			return callControl(p, "input", inputArgs{Text: in.Text, Key: in.Key, Mouse: in.Mouse, X: in.X, Y: in.Y, Button: in.Button, DX: in.DX, DY: in.DY})
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "clipboard",
-		Description: "Read a machine's text clipboard, or set it first when text is given; returns the clipboard text in out. Without a peer it uses this machine."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in clipIn) (*mcp.CallToolResult, ctrlResp, error) {
-			if in.Peer == "" {
+	addPeersTool(s, &mcp.Tool{Name: "clipboard",
+		Description: "Read a machine's text clipboard, or set it first when text is given; returns the clipboard text in out."},
+		func(in clipIn, p *peer) (ctrlResp, error) {
+			if p == nil {
 				text, err := clipboard(clipArgs{Text: in.Text})
-				return nil, ctrlResp{OK: err == nil, Out: text}, err
+				return ctrlResp{OK: err == nil, Out: text}, err
 			}
-			p, err := findPeer(in.Peer)
-			if err != nil {
-				return nil, ctrlResp{}, err
-			}
-			r, err := callControl(p, "clipboard", clipArgs{Text: in.Text})
-			return nil, r, err
+			return callControl(p, "clipboard", clipArgs{Text: in.Text})
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "open_screen",
+	addPeersTool(s, &mcp.Tool{Name: "open_screen",
 		Description: "Open a screen-sharing window on this machine showing a peer's screen with full mouse and keyboard control and a shared clipboard, for the person at this machine (an agent uses screenshot and send_input instead). Several windows to different peers can be open; the focused one gets the keyboard. Returns at once; failures appear in the log."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in peerIn) (*mcp.CallToolResult, ctrlResp, error) {
+		func(_ peerIn, p *peer) (ctrlResp, error) {
 			if !gui {
-				return nil, ctrlResp{}, fmt.Errorf("no window: LANdrop runs without its GUI")
-			}
-			p, err := findPeer(in.Peer)
-			if err != nil {
-				return nil, ctrlResp{}, err
+				return ctrlResp{}, fmt.Errorf("no window: LANdrop runs without its GUI")
 			}
 			go openScreen(p)
-			return nil, ctrlResp{OK: true}, nil
+			return ctrlResp{OK: true}, nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "push",
+	addPeersTool(s, &mcp.Tool{Name: "push",
 		Description: "Copy a file or a whole folder from this machine to a peer at an explicit destination path. Delta copy: only 1 MiB blocks that differ from what is already there are sent, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything on the peer, mode mirror makes the peer folder an exact copy. A file whose destination has the same size and modification time (within 2 s) is skipped unless checksum is set; copied files get the source's modification time. Files go over `connections` parallel connections (default 4). Reply: n = bytes of the source, sent = bytes that crossed the network, files = files compared or copied, skipped = files unchanged by size and time, removed = entries deleted (mirror). Symlinks are skipped."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in putIn) (*mcp.CallToolResult, ctrlResp, error) {
-			p, err := findPeer(in.Peer)
-			if err != nil {
-				return nil, ctrlResp{}, err
-			}
-			r, err := push(p, in.Local, in.Remote, in.opts())
-			return nil, r, err
+		func(in putIn, p *peer) (ctrlResp, error) {
+			return push(p, in.Local, in.Remote, in.opts())
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "update_peer",
+	addPeersTool(s, &mcp.Tool{Name: "update_peer",
 		Description: "Replace a peer's LANdrop with the given binary and restart it in place (landrop.exe for a Windows peer, the landrop executable from LANdrop.app/Contents/MacOS for a Mac). The peer reappears in list_peers with a new id after a few seconds. Needs remote control and the passphrase on the peer."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in updateIn) (*mcp.CallToolResult, ctrlResp, error) {
-			p, err := findPeer(in.Peer)
-			if err != nil {
-				return nil, ctrlResp{}, err
-			}
-			r, err := sendUpdate(p, in.Local)
-			return nil, r, err
+		func(in updateIn, p *peer) (ctrlResp, error) {
+			return sendUpdate(p, in.Local)
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "pull",
-		Description: "Copy a file or a whole folder from a peer to an explicit destination path on this machine. Delta copy: only blocks that differ from the local copy are fetched, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything here, mode mirror makes the local folder an exact copy. A file whose destination has the same size and modification time (within 2 s) is skipped unless checksum is set; copied files get the source's modification time. Files go over `connections` parallel connections (default 4). Reply: n = bytes of the source, sent = bytes that crossed the network, files = files compared or copied, skipped = files unchanged by size and time, removed = entries deleted (mirror). Symlinks are skipped."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in getIn) (*mcp.CallToolResult, ctrlResp, error) {
-			p, err := findPeer(in.Peer)
-			if err != nil {
-				return nil, ctrlResp{}, err
+	addPeersTool(s, &mcp.Tool{Name: "pull",
+		Description: "Copy a file or a whole folder from a peer to an explicit destination path on this machine. Delta copy: only blocks that differ from the local copy are fetched, patched in place; re-running after an interruption resumes. For a folder, mode additive (default) never removes anything here, mode mirror makes the local folder an exact copy. A file whose destination has the same size and modification time (within 2 s) is skipped unless checksum is set; copied files get the source's modification time. Files go over `connections` parallel connections (default 4). Reply: n = bytes of the source, sent = bytes that crossed the network, files = files compared or copied, skipped = files unchanged by size and time, removed = entries deleted (mirror). Symlinks are skipped. With several peers each one's copy goes to local/<peer name>."},
+		func(in getIn, p *peer) (ctrlResp, error) {
+			local := in.Local
+			if len(in.Peers) > 1 {
+				local = filepath.Join(local, p.Name)
 			}
-			r, err := pull(p, in.Remote, in.Local, in.opts())
-			return nil, r, err
+			return pull(p, in.Remote, local, in.opts())
 		})
 
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
-	// After a self-update the previous instance may still hold the port for a
-	// moment, so keep trying before giving up.
-	var ln net.Listener
-	var err error
-	for range mcpBindTries {
-		if ln, err = net.Listen("tcp", mcpAddr); err == nil {
-			break
-		}
-		time.Sleep(time.Second)
-	}
-	if err != nil {
-		appendLog("MCP server error: " + err.Error())
-		return
-	}
-	appendLog("MCP server on http://" + mcpAddr + " (localhost only)")
-	if err := http.Serve(ln, handler); err != nil {
-		appendLog("MCP server error: " + err.Error())
-	}
+	return s
 }

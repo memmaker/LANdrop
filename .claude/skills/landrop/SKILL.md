@@ -21,11 +21,19 @@ same **passphrase** as this machine. Peers: `list_peers`; the id is
 `screenshot`, `send_input`, `clipboard`, `open_screen`, `push`,
 `pull`, `send_file`, `hotspot`, `disk_free`, `update_peer`.
 
+Every tool that targets machines takes `peers`, a list of names (one peer =
+a list of one). It runs on all of them in parallel and replies
+`{"results": [{"peer", "result" | "error"}, ...]}` in the given order; one
+unknown name fails the whole call. `status`, `log`, `disk_free`, `clipboard`
+also accept this machine's own name, and empty `peers` = this machine only.
+All builds at once: `status {"peers": ["AirForceOne", "Workhorse", "Zephyr"]}`.
+`pull` to several peers puts each copy in `local/<peer name>`.
+
 - GUI control: `screenshot`, then `send_input` with `mouse` (move, click,
   double, down/up for drags, scroll) at `x`,`y` = pixel / screenshot size
   (0..1), plus `text`/`key`.
-- `clipboard {peer, text?}` reads, or sets then reads, the text clipboard.
-- `open_screen {peer}` opens a viewer window here, for the human.
+- `clipboard {peers, text?}` reads, or sets then reads, the text clipboard.
+- `open_screen {peers}` opens a viewer window here, for the human.
 - `push`/`pull` are delta copies patched in place; `sent` in the
   reply is what crossed the network (0 = already identical).
   Both take folders too: `mode` `additive` (default, never deletes) or
@@ -36,7 +44,7 @@ same **passphrase** as this machine. Peers: `list_peers`; the id is
 
 ## Which build runs where
 
-`status` (no peer = this machine, or `{"peer": "<name>"}`) returns
+`status` (no peers = this machine, or `{"peers": ["<name>", ...]}`) returns
 `build`: `<git commit> <commit time>`, plus ` dirty` if built from a tree with
 uncommitted changes. Compare with `git log --oneline -1`. The gateway (this
 Mac) must itself run a build that knows the `build` field, or the field is
@@ -65,7 +73,7 @@ to `LANdrop.app/Contents/MacOS/landrop`, `codesign --force --sign -
 /Applications/LANdrop.app`, `open /Applications/LANdrop.app`. Each new
 unsigned binary loses Screen Recording/Accessibility on macOS.
 
-**A peer** (Windows or Mac): `update_peer {"peer": "<name>", "local": "<path
+**A peer** (Windows or Mac): `update_peer {"peers": ["<name>"], "local": "<path
 to binary for the peer's OS>"}`. The peer verifies the binary, swaps it (old
 kept as `<exe>.old` until the new one starts), restarts and reappears under a
 new id within ~5 s. Then check `status` → `build`. Equivalent without MCP:
