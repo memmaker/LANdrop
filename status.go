@@ -18,7 +18,8 @@ const (
 	receiving direction = "receive"
 )
 
-var arrows = map[direction]string{sending: "→ ", receiving: "← "}
+// fromTo names the other party of a transfer row: "To Zephyr", "From Workhorse".
+var fromTo = map[direction]string{sending: "To", receiving: "From"}
 
 // transferState tells a transfer that is moving bytes from a send that lost
 // its connection and is waiting to resume.

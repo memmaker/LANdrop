@@ -194,7 +194,7 @@ func push(p *peer, local, remote string, mode syncMode) (ctrlResp, error) {
 		r, err = copyOne(p, local, src[0].Size, sending, func(pr *progress) (ctrlResp, error) { return putFile(p, "put", local, remote, pr) })
 	}
 	if err == nil && r.OK {
-		appendFileLog("pushed ", local, fmt.Sprintf(" to %s:%s (%s)", p.Name, remote, syncSummary(r)))
+		appendFileLog("pushed ", local, fmt.Sprintf(" to %s: %s (%s)", p.Name, leaf(remote), syncSummary(r)))
 	}
 	return r, err
 }
@@ -213,7 +213,7 @@ func pull(p *peer, remote, local string, mode syncMode) (ctrlResp, error) {
 		r, err = copyOne(p, local, l.N, receiving, func(pr *progress) (ctrlResp, error) { return getFile(p, remote, local, pr) })
 	}
 	if err == nil && r.OK {
-		appendFileLog("pulled ", local, fmt.Sprintf(" from %s:%s (%s)", p.Name, remote, syncSummary(r)))
+		appendFileLog("pulled ", local, fmt.Sprintf(" from %s: %s (%s)", p.Name, leaf(remote), syncSummary(r)))
 	}
 	return r, err
 }

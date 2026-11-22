@@ -21,6 +21,7 @@ import (
 	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/widget"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -125,7 +126,7 @@ var ctrlStatus = widget.NewLabel("")
 // window takes its size from text that changes while it runs: such text gets a
 // fixed slot and is cut off with an ellipsis when it does not fit.
 const (
-	sampleTransferName = "→ a-fairly-long-file-name.ext"
+	sampleTransferName = "From A-Peer-Name  a-fairly-long-file-name.ext"
 	sampleTransferStat = "999.9 MB of 999.9 MB  999.9 MB/s  ETA 99h59m59s"
 )
 
@@ -468,16 +469,54 @@ func appendFileLog(prefix, path, suffix string) {
 		return
 	}
 	fyne.Do(func() {
-		logBox.Add(container.NewHBox(widget.NewLabel(line), newFileLink(path, path), widget.NewLabel(suffix)))
+		// The link shows only the leaf (full path on hover) and the rest is cut
+		// to the window, so a long path never widens the window.
+		rest := widget.NewLabel(suffix)
+		rest.Truncation = fyne.TextTruncateEllipsis
+		logBox.Add(container.NewBorder(nil, nil, container.NewHBox(widget.NewLabel(line), newFileLink(path, leaf(path))), nil, rest))
 		logTail = nil
 		logScroll.ScrollToBottom()
 	})
 }
 
-// fileLink is a file or folder shown as text; a click offers Show and Open.
+// fileLink is a file or folder shown as text (usually its leaf); hovering
+// shows the full path, a click offers Show and Open.
 type fileLink struct {
 	widget.Hyperlink
 	path string
+	tip  *widget.PopUp
+}
+
+// tipOffset places the path tooltip below-right of the pointer, off the link.
+var tipOffset = fyne.NewPos(12, 18)
+
+func (l *fileLink) MouseIn(e *desktop.MouseEvent) {
+	l.Hyperlink.MouseIn(e)
+	if c := fyne.CurrentApp().Driver().CanvasForObject(l); c != nil && l.tip == nil {
+		l.tip = widget.NewPopUp(widget.NewLabel(l.path), c)
+		l.tip.ShowAtPosition(e.AbsolutePosition.Add(tipOffset))
+	}
+}
+
+func (l *fileLink) MouseOut() {
+	l.Hyperlink.MouseOut()
+	l.hideTip()
+}
+
+func (l *fileLink) hideTip() {
+	if l.tip != nil {
+		l.tip.Hide()
+		l.tip = nil
+	}
+}
+
+// leaf is the last element of a path in either OS's notation.
+func leaf(p string) string {
+	p = strings.TrimRight(p, `/\`)
+	if i := strings.LastIndexAny(p, `/\`); i >= 0 {
+		return p[i+1:]
+	}
+	return p
 }
 
 func newFileLink(path, text string) *fileLink {
@@ -488,6 +527,7 @@ func newFileLink(path, text string) *fileLink {
 }
 
 func (l *fileLink) Tapped(e *fyne.PointEvent) {
+	l.hideTip()
 	run := func(what string, f func() error) {
 		if err := f(); err != nil {
 			appendLog(what + " " + l.path + ": " + err.Error())
@@ -804,7 +844,7 @@ func newProgress(w io.Writer, c net.Conn, dir direction, name, path, peer string
 	link := newFileLink(path, name)
 	link.Truncation = fyne.TextTruncateEllipsis
 	p.row = container.NewBorder(nil, nil,
-		fixedWidth(container.NewBorder(nil, nil, widget.NewLabel(arrows[dir]), nil, link), sampleTransferName),
+		fixedWidth(container.NewBorder(nil, nil, widget.NewLabel(fromTo[dir]+" "+peer), nil, link), sampleTransferName),
 		container.NewHBox(fixedLabel(p.stat, sampleTransferStat), widget.NewButton("Cancel", p.cancel)),
 		p.bar)
 	fyne.Do(func() { transfers.Add(p.row) })

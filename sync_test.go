@@ -41,3 +41,11 @@ func TestPrepareTreeStaysInside(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLeaf(t *testing.T) {
+	for in, want := range map[string]string{`C:\Users\Public\big\`: "big", "/tmp/x/y.bin": "y.bin", "C:/a/b": "b", "plain": "plain"} {
+		if got := leaf(in); got != want {
+			t.Errorf("leaf(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
