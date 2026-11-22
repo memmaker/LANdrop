@@ -24,6 +24,8 @@ same **passphrase** as this machine. Peers: `list_peers`; the id is
 - `open_screen {peer}` opens a viewer window here, for the human.
 - `put_file`/`get_file` are delta copies patched in place; `sent` in the
   reply is what crossed the network (0 = already identical).
+  Both take folders too: `mode` `additive` (default, never deletes) or
+  `mirror` (exact copy, deletes extras); reply adds `files`, `removed`.
 
 ## Which build runs where
 

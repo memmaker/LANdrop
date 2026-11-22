@@ -100,6 +100,15 @@ hashes the 1 MiB blocks it already has, the sender sends only blocks that
 differ, and the file is patched in place. An interrupted transfer resumes the
 same way, and re-copying an unchanged file sends nothing.
 
+`put_file`/`get_file` also take a folder. `mode` picks how:
+
+- `additive` (default): creates and updates files, never removes anything on
+  the destination. A file on one side that is a folder on the other is an error.
+- `mirror`: also removes what the source lacks (and replaces type conflicts),
+  so both trees end identical. Only differing blocks cross the network.
+
+Symlinks and special files are skipped.
+
 ## Hotspot mode
 
 The **Hotspot** button moves every LANdrop machine off the Wi-Fi router onto a
