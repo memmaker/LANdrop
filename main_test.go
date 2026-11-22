@@ -108,3 +108,13 @@ func TestPeerFree(t *testing.T) {
 		t.Errorf("peer reports %d bytes free, disk has %d", got, want)
 	}
 }
+
+func TestAppIDMatchesFyneApp(t *testing.T) {
+	b, err := os.ReadFile("FyneApp.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `ID = "`+appID+`"`) {
+		t.Fatalf("FyneApp.toml ID differs from appID %q: preferences would split", appID)
+	}
+}

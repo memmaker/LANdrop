@@ -79,6 +79,9 @@ type header struct {
 	Data json.RawMessage `json:"data,omitempty"` // op-specific payload
 }
 
+// appID must match ID in FyneApp.toml.
+const appID = "com.memmaker.landrop"
+
 const xferLayout = "2006-01-02_15-04-05"
 
 type peer struct {
@@ -168,7 +171,10 @@ func main() {
 	ln, beacons := listenBoth()
 	self.Port = ln.Addr().(*net.TCPAddr).Port
 
-	a := app.New()
+	// The ID is fixed in code, not only in FyneApp.toml metadata (which only
+	// `fyne package` embeds): preferences (name, passphrase, remote toggle) live
+	// under it, so a plain `go build` or a self-update must keep finding them.
+	a := app.NewWithID(appID)
 	a.SetIcon(fyne.NewStaticResource("Icon.png", iconPNG))
 	gui = true
 	if n := a.Preferences().String("name"); n != "" {
