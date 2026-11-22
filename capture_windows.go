@@ -252,6 +252,7 @@ func (cp *capturer) next(wait time.Duration) (*image.RGBA, []image.Rectangle, bo
 		}
 		return nil, nil, false, nil
 	case C.LD_LOST:
+		appendLog(fmt.Sprintf("screen sharing: Desktop Duplication access lost (HRESULT 0x%08X), reopening", uint32(cp.d.hr)))
 		C.ldDupClose(cp.d)
 		if hr := C.ldDupOpen(cp.d); hr < 0 {
 			appendLog(fmt.Sprintf("screen sharing: Desktop Duplication lost (HRESULT 0x%08X), using GDI capture", uint32(hr)))

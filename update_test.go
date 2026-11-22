@@ -33,7 +33,7 @@ func TestSwapBinary(t *testing.T) {
 	if b, _ := os.ReadFile(exe + ".old"); string(b) != "old" {
 		t.Fatalf("previous binary not kept as .old: %q", b)
 	}
-	if !isUpdateFile("sub/" + updateName()) || isUpdateFile("landrop.txt") {
+	if !isUpdateFile("sub/"+updateName()) || isUpdateFile("landrop.txt") {
 		t.Fatal("isUpdateFile")
 	}
 }

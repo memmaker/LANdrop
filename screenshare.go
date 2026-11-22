@@ -190,6 +190,7 @@ func streamScreen(ctx context.Context, c net.Conn) error {
 				}
 			}
 			if prev == nil {
+				appendLog(fmt.Sprintf("screen sharing: first frame %dx%d, %d tiles", b.Dx(), b.Dy(), len(tiles)))
 				prev = image.NewRGBA(b)
 			}
 			for _, t := range tiles {
