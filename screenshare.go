@@ -118,10 +118,15 @@ func serveScreen(c net.Conn, r *bufio.Reader, from string) {
 		defer cancel()
 		var inj injector
 		dec := json.NewDecoder(r)
+		n := 0
 		for {
 			var e remoteEvent
 			if err := dec.Decode(&e); err != nil {
+				appendLog(fmt.Sprintf("screen sharing input: %d events, stopped: %v", n, err))
 				return
+			}
+			if n++; n == 1 {
+				appendLog(fmt.Sprintf("screen sharing input: first event %+v", e))
 			}
 			if err := inj.inject(e); err != nil {
 				appendLog("screen sharing input: " + err.Error())

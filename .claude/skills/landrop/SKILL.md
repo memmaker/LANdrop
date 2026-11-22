@@ -71,3 +71,8 @@ back on error, and always `Start-Process` the exe again so the peer comes back.
   must treat a read timeout as "no change", not as failure.
 - Find a Windows peer's LANdrop port:
   `Get-NetTCPConnection -State Listen -OwningProcess (Get-Process landrop).Id`.
+- Windows screen-sharing input needs LANdrop elevated on some machines:
+  unelevated, SendInput/SetCursorPos silently do nothing (log shows events
+  arriving, cursor never moves). Run it from a logon scheduled task with
+  "highest privileges" (`schtasks /create /tn LANdrop /sc onlogon /rl highest /it`),
+  not the HKCU Run key. Zephyr is set up this way.
