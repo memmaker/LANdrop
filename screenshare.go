@@ -48,7 +48,8 @@ const (
 	frameInterval  = time.Second / 30
 	idleWait       = 100 * time.Millisecond // capture wait; also the cursor poll period
 	maxTileBytes   = 16 << 20
-	frameTimeout   = 10 * time.Second // a viewer that takes longer per frame is gone
+	frameTimeout   = 10 * time.Second       // a viewer that takes longer per frame is gone
+	clipPoll       = 500 * time.Millisecond // viewer clipboard poll period
 )
 
 type codec uint8
@@ -58,6 +59,7 @@ const (
 	codecJPEG                // JPEG of the tile
 	codecFlate               // deflated RGBA rows of the tile
 	codecCursor              // PNG of the cursor; X, Y = hot spot
+	codecClip                // UTF-8 text the host copied
 )
 
 type tileHdr struct {
@@ -81,6 +83,7 @@ const (
 	evScroll  evKind = "scroll"
 	evKeyDown evKind = "keydown"
 	evKeyUp   evKind = "keyup"
+	evClip    evKind = "clip" // viewer copied Text
 )
 
 type mouseButton int
@@ -92,13 +95,50 @@ const (
 )
 
 type remoteEvent struct {
-	Kind   evKind       `json:"k"`
-	X      float64      `json:"x,omitempty"` // 0..1 across the display
-	Y      float64      `json:"y,omitempty"`
-	Button mouseButton  `json:"b,omitempty"`
-	DX     float32      `json:"dx,omitempty"` // scroll, in Fyne scroll units
-	DY     float32      `json:"dy,omitempty"`
-	Key    fyne.KeyName `json:"key,omitempty"` // physical key, US layout names
+	Kind   evKind      `json:"k"`
+	X      float64     `json:"x,omitempty"` // 0..1 across the display
+	Y      float64     `json:"y,omitempty"`
+	Button mouseButton `json:"b,omitempty"`
+	DX     float32     `json:"dx,omitempty"` // scroll, in Fyne scroll units
+	DY     float32     `json:"dy,omitempty"`
+	Scan   pcScan      `json:"sc,omitempty"`   // physical key
+	Text   string      `json:"text,omitempty"` // clipboard text
+}
+
+// clipSync shares the text clipboard during a screen session. Each side polls
+// its own clipboard and sends changes. last is the text both sides have, so a
+// received value is not echoed back. Only text; other content is not synced.
+type clipSync struct {
+	mu   sync.Mutex
+	last string
+}
+
+func newClipSync() *clipSync { return &clipSync{last: readClipboard()} }
+
+func readClipboard() (t string) {
+	fyne.DoAndWait(func() { t = fyne.CurrentApp().Clipboard().Content() })
+	return t
+}
+
+// changed returns the local clipboard text if it differs from what the other
+// side has. Empty (nothing or non-text copied) never counts as a change.
+func (c *clipSync) changed() (string, bool) {
+	t := readClipboard()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if t == "" || t == c.last {
+		return "", false
+	}
+	c.last = t
+	return t, true
+}
+
+// set puts text from the other side on the local clipboard.
+func (c *clipSync) set(t string) {
+	c.mu.Lock()
+	c.last = t
+	c.mu.Unlock()
+	fyne.DoAndWait(func() { fyne.CurrentApp().Clipboard().SetContent(t) })
 }
 
 // ---- host ----
@@ -114,6 +154,7 @@ func serveScreen(c net.Conn, r *bufio.Reader, from string) {
 	if err := inputPermission(); err != nil {
 		appendLog("screen sharing: " + err.Error())
 	}
+	clip := newClipSync()
 	go func() {
 		defer cancel()
 		var inj injector
@@ -128,13 +169,17 @@ func serveScreen(c net.Conn, r *bufio.Reader, from string) {
 			if n++; n == 1 {
 				appendLog(fmt.Sprintf("screen sharing input: first event %+v", e))
 			}
+			if e.Kind == evClip {
+				clip.set(e.Text)
+				continue
+			}
 			if err := inj.inject(e); err != nil {
 				appendLog("screen sharing input: " + err.Error())
 			}
 		}
 	}()
 
-	err := streamScreen(ctx, c)
+	err := streamScreen(ctx, c, clip)
 	if ctx.Err() == nil && err != nil {
 		appendLog("screen sharing with " + from + " ended: " + err.Error())
 		return
@@ -148,7 +193,7 @@ type cursorShape struct {
 	hot image.Point
 }
 
-func streamScreen(ctx context.Context, c net.Conn) error {
+func streamScreen(ctx context.Context, c net.Conn, clip *clipSync) error {
 	cp, err := newCapturer()
 	if err != nil {
 		return err
@@ -175,6 +220,14 @@ func streamScreen(ctx context.Context, c net.Conn) error {
 					return err
 				}
 				if err := writeMsg(w, tileHdr{X: uint16(cur.hot.X), Y: uint16(cur.hot.Y), Codec: codecCursor}, pb.Bytes()); err != nil {
+					return err
+				}
+				sent = true
+			}
+			if t, ok := clip.changed(); ok {
+				if len(t) > maxTileBytes {
+					appendLog("screen sharing: clipboard too large to share")
+				} else if err := writeMsg(w, tileHdr{Codec: codecClip}, []byte(t)); err != nil {
 					return err
 				}
 				sent = true
@@ -384,8 +437,8 @@ func openScreen(p *peer) {
 	}
 	appendLog("screen sharing with " + p.Name + " started")
 
-	events := make(chan remoteEvent, 1024)
-	s := &remoteScreen{events: events}
+	events, done := make(chan remoteEvent, 1024), make(chan struct{})
+	s := &remoteScreen{events: events, done: done, clip: newClipSync()}
 	s.img = &canvas.Image{FillMode: canvas.ImageFillContain, ScaleMode: canvas.ImageScaleFastest} // GPU scales; Smooth rescales every frame on the CPU
 	s.ExtendBaseWidget(s)
 	var w fyne.Window
@@ -394,24 +447,43 @@ func openScreen(p *peer) {
 		w.SetContent(s)
 		w.Resize(fyne.NewSize(1280, 800))
 		if dc, ok := w.Canvas().(desktop.Canvas); ok {
-			dc.SetOnKeyDown(func(k *fyne.KeyEvent) { s.send(remoteEvent{Kind: evKeyDown, Key: k.Name}) })
-			dc.SetOnKeyUp(func(k *fyne.KeyEvent) { s.send(remoteEvent{Kind: evKeyUp, Key: k.Name}) })
+			dc.SetOnKeyDown(func(k *fyne.KeyEvent) { s.key(evKeyDown, k) })
+			dc.SetOnKeyUp(func(k *fyne.KeyEvent) { s.key(evKeyUp, k) })
 		}
 		w.SetOnClosed(func() { c.Close() })
 		w.Show()
 	})
 	go func() { // event writer, so a slow link never blocks the UI thread
 		enc := json.NewEncoder(c)
-		for e := range events {
-			if enc.Encode(e) != nil {
-				c.Close()
+		for {
+			select {
+			case e := <-events:
+				if enc.Encode(e) != nil {
+					c.Close()
+					return
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	go func() { // clipboard poller
+		t := time.NewTicker(clipPoll)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				if text, ok := s.clip.changed(); ok {
+					s.send(remoteEvent{Kind: evClip, Text: text})
+				}
+			case <-done:
 				return
 			}
 		}
 	}()
 	err = s.receive(io.MultiReader(dec.Buffered(), c))
 	c.Close()
-	close(events)
+	close(done)
 	appendLog("screen sharing with " + p.Name + " ended: " + err.Error())
 	fyne.Do(w.Close)
 }
@@ -421,6 +493,8 @@ type remoteScreen struct {
 	img     *canvas.Image
 	frame   *image.RGBA // UI thread only
 	events  chan remoteEvent
+	done    chan struct{} // closed when the session ends
+	clip    *clipSync
 	cursor  desktop.Cursor // UI thread only; the host's pointer shape
 	pressed bool           // a button is down; DragEnd may arrive instead of MouseUp
 	button  mouseButton
@@ -476,6 +550,8 @@ func (s *remoteScreen) receive(r io.Reader) error {
 			}
 			cur := &remoteCursor{img, image.Pt(int(h.X), int(h.Y))}
 			fyne.Do(func() { s.cursor = cur })
+		case codecClip:
+			s.clip.set(string(data))
 		case codecEnd:
 			var wg sync.WaitGroup
 			for _, t := range pending {
@@ -522,7 +598,22 @@ func (s *remoteScreen) paint(size image.Point, tiles []*tile) {
 	s.img.Refresh()
 }
 
-func (s *remoteScreen) send(e remoteEvent) { s.events <- e }
+// key sends a key by its physical position, so the host's own layout and
+// modifiers decide the character. Fyne's key names follow the viewer's layout
+// and are empty for keys like ß, so they are not used.
+func (s *remoteScreen) key(k evKind, e *fyne.KeyEvent) {
+	if sc, ok := localToPC(e.Physical.ScanCode); ok {
+		s.send(remoteEvent{Kind: k, Scan: sc})
+	}
+}
+
+// send queues e for the host; after the session ends it is dropped.
+func (s *remoteScreen) send(e remoteEvent) {
+	select {
+	case s.events <- e:
+	case <-s.done:
+	}
+}
 
 // norm maps a widget position to 0..1 over the remote display, undoing the
 // letterboxing of ImageFillContain.

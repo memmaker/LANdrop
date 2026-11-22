@@ -15,3 +15,5 @@ type injector struct{}
 func (injector) inject(remoteEvent) error {
 	return fmt.Errorf("remote input is not supported on this platform")
 }
+
+func localToPC(int) (pcScan, bool) { return 0, false }

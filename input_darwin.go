@@ -3,8 +3,10 @@
 package main
 
 /*
-#cgo LDFLAGS: -framework ApplicationServices
+#cgo LDFLAGS: -framework ApplicationServices -framework Carbon
 #include <ApplicationServices/ApplicationServices.h>
+#include <Carbon/Carbon.h>
+static bool ldISOKeyboard(void) { return KBGetLayoutType(LMGetKbdType()) == kKeyboardISO; }
 
 static CGPoint ldPoint(double nx, double ny) {
 	CGRect b = CGDisplayBounds(CGMainDisplayID());
@@ -40,12 +42,11 @@ import "C"
 
 import (
 	"fmt"
+	"maps"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
-
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/driver/desktop"
 )
 
 func sendInput(a inputArgs) error {
@@ -179,11 +180,11 @@ func (in *injector) inject(e remoteEvent) error {
 	case evScroll:
 		C.ldScroll(C.int(e.DX), C.int(e.DY))
 	case evKeyDown, evKeyUp:
-		code, ok := macVK[e.Key]
+		code, ok := pcToMac()[e.Scan]
 		if !ok {
-			return fmt.Errorf("unmapped key %q", e.Key)
+			return fmt.Errorf("no Mac key for scancode %#x", e.Scan)
 		}
-		if f, ok := macModFlag[e.Key]; ok {
+		if f, ok := macModFlag[code]; ok {
 			if e.Kind == evKeyDown {
 				in.flags |= f
 			} else {
@@ -197,29 +198,53 @@ func (in *injector) inject(e remoteEvent) error {
 	return nil
 }
 
-var macModFlag = map[fyne.KeyName]C.CGEventFlags{
-	desktop.KeyShiftLeft: C.kCGEventFlagMaskShift, desktop.KeyShiftRight: C.kCGEventFlagMaskShift,
-	desktop.KeyControlLeft: C.kCGEventFlagMaskControl, desktop.KeyControlRight: C.kCGEventFlagMaskControl,
-	desktop.KeyAltLeft: C.kCGEventFlagMaskAlternate, desktop.KeyAltRight: C.kCGEventFlagMaskAlternate,
-	desktop.KeySuperLeft: C.kCGEventFlagMaskCommand, desktop.KeySuperRight: C.kCGEventFlagMaskCommand,
+// macModFlag maps modifier key codes to the flag they hold down.
+var macModFlag = map[uint16]C.CGEventFlags{
+	56: C.kCGEventFlagMaskShift, 60: C.kCGEventFlagMaskShift,
+	59: C.kCGEventFlagMaskControl, 62: C.kCGEventFlagMaskControl,
+	58: C.kCGEventFlagMaskAlternate, 61: C.kCGEventFlagMaskAlternate,
+	55: C.kCGEventFlagMaskCommand, 54: C.kCGEventFlagMaskCommand,
 }
 
-// macVK maps Fyne key names to ANSI virtual key codes (physical positions).
-var macVK = map[fyne.KeyName]uint16{
-	fyne.KeyA: 0, fyne.KeyS: 1, fyne.KeyD: 2, fyne.KeyF: 3, fyne.KeyH: 4, fyne.KeyG: 5, fyne.KeyZ: 6, fyne.KeyX: 7,
-	fyne.KeyC: 8, fyne.KeyV: 9, fyne.KeyB: 11, fyne.KeyQ: 12, fyne.KeyW: 13, fyne.KeyE: 14, fyne.KeyR: 15,
-	fyne.KeyY: 16, fyne.KeyT: 17, fyne.Key1: 18, fyne.Key2: 19, fyne.Key3: 20, fyne.Key4: 21, fyne.Key6: 22,
-	fyne.Key5: 23, fyne.KeyEqual: 24, fyne.Key9: 25, fyne.Key7: 26, fyne.KeyMinus: 27, fyne.Key8: 28,
-	fyne.Key0: 29, fyne.KeyRightBracket: 30, fyne.KeyO: 31, fyne.KeyU: 32, fyne.KeyLeftBracket: 33,
-	fyne.KeyI: 34, fyne.KeyP: 35, fyne.KeyReturn: 36, fyne.KeyL: 37, fyne.KeyJ: 38, fyne.KeyApostrophe: 39,
-	fyne.KeyK: 40, fyne.KeySemicolon: 41, fyne.KeyBackslash: 42, fyne.KeyComma: 43, fyne.KeySlash: 44,
-	fyne.KeyN: 45, fyne.KeyM: 46, fyne.KeyPeriod: 47, fyne.KeyTab: 48, fyne.KeySpace: 49, fyne.KeyBackTick: 50,
-	fyne.KeyBackspace: 51, fyne.KeyEscape: 53, fyne.KeyEnter: 76,
-	desktop.KeySuperRight: 54, desktop.KeySuperLeft: 55, desktop.KeyShiftLeft: 56, desktop.KeyCapsLock: 57,
-	desktop.KeyAltLeft: 58, desktop.KeyControlLeft: 59, desktop.KeyShiftRight: 60, desktop.KeyAltRight: 61,
-	desktop.KeyControlRight: 62,
-	fyne.KeyF1:              122, fyne.KeyF2: 120, fyne.KeyF3: 99, fyne.KeyF4: 118, fyne.KeyF5: 96, fyne.KeyF6: 97,
-	fyne.KeyF7: 98, fyne.KeyF8: 100, fyne.KeyF9: 101, fyne.KeyF10: 109, fyne.KeyF11: 103, fyne.KeyF12: 111,
-	fyne.KeyHome: 115, fyne.KeyPageUp: 116, fyne.KeyDelete: 117, fyne.KeyEnd: 119, fyne.KeyPageDown: 121,
-	fyne.KeyLeft: 123, fyne.KeyRight: 124, fyne.KeyDown: 125, fyne.KeyUp: 126,
+// macToPCTable maps Mac virtual key codes (physical positions) to PC set-1
+// scancodes. Command is the Windows key.
+var macToPCTable = map[uint16]pcScan{
+	0: 0x1E, 1: 0x1F, 2: 0x20, 3: 0x21, 4: 0x23, 5: 0x22, 6: 0x2C, 7: 0x2D, 8: 0x2E, 9: 0x2F,
+	11: 0x30, 12: 0x10, 13: 0x11, 14: 0x12, 15: 0x13, 16: 0x15, 17: 0x14, 18: 0x02, 19: 0x03,
+	20: 0x04, 21: 0x05, 22: 0x07, 23: 0x06, 24: 0x0D, 25: 0x0A, 26: 0x08, 27: 0x0C, 28: 0x09,
+	29: 0x0B, 30: 0x1B, 31: 0x18, 32: 0x16, 33: 0x1A, 34: 0x17, 35: 0x19, 36: 0x1C, 37: 0x26,
+	38: 0x24, 39: 0x28, 40: 0x25, 41: 0x27, 42: 0x2B, 43: 0x33, 44: 0x35, 45: 0x31, 46: 0x32,
+	47: 0x34, 48: 0x0F, 49: 0x39, 51: 0x0E, 53: 0x01,
+	54: 0x15C, 55: 0x15B, 56: 0x2A, 57: 0x3A, 58: 0x38, 59: 0x1D, 60: 0x36, 61: 0x138, 62: 0x11D,
+	122: 0x3B, 120: 0x3C, 99: 0x3D, 118: 0x3E, 96: 0x3F, 97: 0x40, 98: 0x41, 100: 0x42,
+	101: 0x43, 109: 0x44, 103: 0x57, 111: 0x58,
+	114: 0x152, 115: 0x147, 116: 0x149, 117: 0x153, 119: 0x14F, 121: 0x151,
+	123: 0x14B, 124: 0x14D, 125: 0x150, 126: 0x148,
+	65: 0x53, 67: 0x37, 69: 0x4E, 71: 0x45, 75: 0x135, 76: 0x11C, 78: 0x4A,
+	82: 0x52, 83: 0x4F, 84: 0x50, 85: 0x51, 86: 0x4B, 87: 0x4C, 88: 0x4D, 89: 0x47, 91: 0x48, 92: 0x49,
+}
+
+// macToPC is macToPCTable plus the two keys macOS swaps on ISO keyboards: the
+// key left of 1 and the key right of left Shift (PC 0x29 and 0x56).
+var macToPC = sync.OnceValue(func() map[uint16]pcScan {
+	m := maps.Clone(macToPCTable)
+	m[50], m[10] = 0x29, 0x56
+	if C.ldISOKeyboard() {
+		m[10], m[50] = 0x29, 0x56
+	}
+	return m
+})
+
+var pcToMac = sync.OnceValue(func() map[pcScan]uint16 {
+	m := map[pcScan]uint16{}
+	for mac, pc := range macToPC() {
+		m[pc] = mac
+	}
+	return m
+})
+
+// localToPC: GLFW on macOS reports the Mac virtual key code as the scancode.
+func localToPC(sc int) (pcScan, bool) {
+	pc, ok := macToPC()[uint16(sc)]
+	return pc, ok
 }
