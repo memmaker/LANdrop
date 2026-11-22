@@ -46,23 +46,33 @@ type logArgs struct {
 type putArgs struct {
 	Path string `json:"path"` // destination path on the peer
 	Size int64  `json:"size"`
+	// Delta: the sender speaks delta copy; the peer answers with block sums
+	// of the existing file and patches it in place.
+	Delta bool `json:"delta,omitempty"`
 }
 
 type getArgs struct {
-	Path string `json:"path"` // source path on the peer
+	Path  string `json:"path"` // source path on the peer
+	Delta bool   `json:"delta,omitempty"`
+	Sums  []byte `json:"sums,omitempty"` // block sums of the requester's copy
 }
 
 // ctrlResp is the reply to any control request.
 type ctrlResp struct {
-	OK   bool     `json:"ok"`
-	Err  string   `json:"err,omitempty"`
-	Out  string   `json:"out,omitempty"`
-	Code int      `json:"code"`
-	N    int64    `json:"n,omitempty"`    // byte count, for put/get
-	Img  []byte   `json:"img,omitempty"`  // PNG, for screenshot (JSON-encoded as base64)
-	Stat *status  `json:"stat,omitempty"` // for status
-	Log  []string `json:"log,omitempty"`  // for log
-	Free uint64   `json:"free,omitempty"` // for a disk request
+	OK   bool   `json:"ok"`
+	Err  string `json:"err,omitempty"`
+	Out  string `json:"out,omitempty"`
+	Code int    `json:"code"`
+	N    int64  `json:"n,omitempty"`    // byte count, for put/get
+	Sent int64  `json:"sent,omitempty"` // file bytes that crossed the network (delta copy)
+	// Delta: this side speaks delta copy for the put/get in progress; Sums are
+	// its block sums for a put.
+	Delta bool     `json:"delta,omitempty"`
+	Sums  []byte   `json:"sums,omitempty"`
+	Img   []byte   `json:"img,omitempty"`  // PNG, for screenshot (JSON-encoded as base64)
+	Stat  *status  `json:"stat,omitempty"` // for status
+	Log   []string `json:"log,omitempty"`  // for log
+	Free  uint64   `json:"free,omitempty"` // for a disk request
 }
 
 // handleDisk answers a "disk" request: the bytes left where received files
@@ -222,6 +232,31 @@ func recvFile(r *bufio.Reader, reply func(ctrlResp), a putArgs) {
 		reply(ctrlResp{Err: err.Error()})
 		return
 	}
+	if a.Delta { // patch the existing file in place
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+		if err != nil {
+			reply(ctrlResp{Err: err.Error()})
+			return
+		}
+		defer f.Close()
+		have := int64(0)
+		if st, err := f.Stat(); err == nil {
+			have = min(st.Size(), a.Size)
+		}
+		sums, err := blockSums(f, have)
+		if err != nil {
+			reply(ctrlResp{Err: err.Error()})
+			return
+		}
+		reply(ctrlResp{OK: true, Delta: true, Sums: sums})
+		n, err := deltaRecv(r, f, a.Size, nil)
+		if err != nil {
+			reply(ctrlResp{Err: err.Error(), Sent: n})
+			return
+		}
+		reply(ctrlResp{OK: true, N: a.Size, Sent: n})
+		return
+	}
 	f, err := os.Create(path)
 	if err != nil {
 		reply(ctrlResp{Err: err.Error()})
@@ -249,6 +284,11 @@ func sendFile(c net.Conn, reply func(ctrlResp), a getArgs) {
 	st, err := f.Stat()
 	if err != nil || st.IsDir() {
 		reply(ctrlResp{Err: "not a regular file"})
+		return
+	}
+	if a.Delta {
+		reply(ctrlResp{OK: true, N: st.Size(), Delta: true})
+		deltaSend(c, f, st.Size(), a.Sums, nil)
 		return
 	}
 	reply(ctrlResp{OK: true, N: st.Size()})
@@ -347,7 +387,7 @@ func putFile(p *peer, op, local, remote string) (ctrlResp, error) {
 		return ctrlResp{}, err
 	}
 	defer c.Close()
-	raw, _ := json.Marshal(putArgs{Path: remote, Size: st.Size()})
+	raw, _ := json.Marshal(putArgs{Path: remote, Size: st.Size(), Delta: op == "put"})
 	h := header{Type: "control", From: myName(), Op: op, Pass: remotePass(), Data: raw}
 	if err := json.NewEncoder(c).Encode(h); err != nil {
 		return ctrlResp{}, err
@@ -360,7 +400,11 @@ func putFile(p *peer, op, local, remote string) (ctrlResp, error) {
 	if !ack.OK {
 		return ack, nil
 	}
-	if _, err := io.Copy(c, f); err != nil {
+	if ack.Delta {
+		if _, err := deltaSend(c, f, st.Size(), ack.Sums, nil); err != nil {
+			return ctrlResp{}, err
+		}
+	} else if _, err := io.Copy(c, f); err != nil {
 		return ctrlResp{}, err
 	}
 	var done ctrlResp
@@ -372,12 +416,28 @@ func putFile(p *peer, op, local, remote string) (ctrlResp, error) {
 
 // getFile pulls remote from p and writes it to the local path.
 func getFile(p *peer, remote, local string) (ctrlResp, error) {
+	if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
+		return ctrlResp{}, err
+	}
+	f, err := os.OpenFile(local, os.O_RDWR|os.O_CREATE, 0o644) // patched in place
+	if err != nil {
+		return ctrlResp{}, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return ctrlResp{}, err
+	}
+	sums, err := blockSums(f, st.Size())
+	if err != nil {
+		return ctrlResp{}, err
+	}
 	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
 	if err != nil {
 		return ctrlResp{}, err
 	}
 	defer c.Close()
-	raw, _ := json.Marshal(getArgs{Path: remote})
+	raw, _ := json.Marshal(getArgs{Path: remote, Delta: true, Sums: sums})
 	h := header{Type: "control", From: myName(), Op: "get", Pass: remotePass(), Data: raw}
 	if err := json.NewEncoder(c).Encode(h); err != nil {
 		return ctrlResp{}, err
@@ -391,16 +451,19 @@ func getFile(p *peer, remote, local string) (ctrlResp, error) {
 	if !resp.OK {
 		return resp, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
-		return ctrlResp{}, err
-	}
-	f, err := os.Create(local)
-	if err != nil {
-		return ctrlResp{}, err
-	}
-	defer f.Close()
 	// Bytes the decoder read past the JSON status are the start of the file.
 	src := io.MultiReader(dec.Buffered(), c)
+	if resp.Delta {
+		n, err := deltaRecv(src, f, resp.N, nil)
+		if err != nil {
+			return ctrlResp{}, err
+		}
+		return ctrlResp{OK: true, N: resp.N, Sent: n}, nil
+	}
+	// peer without delta copy: plain full copy
+	if err := f.Truncate(0); err != nil {
+		return ctrlResp{}, err
+	}
 	n, err := io.CopyN(f, src, resp.N)
 	if err != nil {
 		return ctrlResp{}, err

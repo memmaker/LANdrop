@@ -67,11 +67,14 @@ func downloadsDir() string {
 
 type header struct {
 	Type string `json:"type"` // "chat" | "file" | "control" | "hotspot" | "disk"
-	From string `json:"from"`
-	Text string `json:"text,omitempty"`
-	Name string `json:"name,omitempty"`
-	Size int64  `json:"size,omitempty"`
-	Xfer string `json:"xfer,omitempty"` // transfer timestamp; groups files of one drop
+	// Delta: the sender of a file speaks delta copy (delta.go). A receiver
+	// without it answers with a plain resume offset instead.
+	Delta bool   `json:"delta,omitempty"`
+	From  string `json:"from"`
+	Text  string `json:"text,omitempty"`
+	Name  string `json:"name,omitempty"`
+	Size  int64  `json:"size,omitempty"`
+	Xfer  string `json:"xfer,omitempty"` // transfer timestamp; groups files of one drop
 
 	// request fields (Type == "control" or "hotspot")
 	Op   string          `json:"op,omitempty"`   // e.g. "exec", "launch"; hotspot: see hotspot.go
@@ -809,7 +812,17 @@ func (p *progress) done() {
 
 func (p *progress) Write(b []byte) (int, error) {
 	n, err := p.w.Write(b)
-	done := p.n.Add(int64(n))
+	p.add(int64(n))
+	return n, err
+}
+
+// add counts n more bytes of the file as done (sent, received or found equal).
+// A nil progress counts nothing.
+func (p *progress) add(n int64) {
+	if p == nil {
+		return
+	}
+	done := p.n.Add(n)
 	if n > 0 {
 		p.moved.Store(time.Now().UnixNano())
 	}
@@ -823,7 +836,6 @@ func (p *progress) Write(b []byte) (int, error) {
 		}
 		fyne.Do(func() { p.bar.SetValue(v); p.stat.SetText(stat) })
 	}
-	return n, err
 }
 
 func humanBytes(b float64) string {
@@ -844,14 +856,25 @@ func send(p *peer, h header, body *os.File) error {
 		return err
 	}
 	defer c.Close()
+	h.Delta = body != nil
 	if err := json.NewEncoder(c).Encode(h); err != nil {
 		return err
 	}
 	if body == nil {
 		return nil
 	}
-	var off struct{ Offset int64 }
+	var off fileOffer
 	if err := json.NewDecoder(c).Decode(&off); err != nil {
+		return err
+	}
+	if off.Delta {
+		setWaiting(body, nil)
+		pr := newProgress(c, c, sending, h.Name, p.Name, 0, h.Size)
+		defer pr.done()
+		_, err := deltaSend(c, body, h.Size, off.Sums, pr)
+		if pr.cancelled.Load() {
+			return errCancelled
+		}
 		return err
 	}
 	if _, err := body.Seek(off.Offset, io.SeekStart); err != nil {
@@ -868,6 +891,14 @@ func send(p *peer, h header, body *os.File) error {
 }
 
 var errCancelled = errors.New("cancelled")
+
+// fileOffer is a file receiver's first reply: the block sums of what it already
+// has (Delta), or for a sender without delta support the bytes it has (Offset).
+type fileOffer struct {
+	Offset int64  `json:"offset"`
+	Delta  bool   `json:"delta,omitempty"`
+	Sums   []byte `json:"sums,omitempty"`
+}
 
 // How long a send keeps trying to reach its peer again without making progress.
 // Long enough for both machines to change Wi-Fi network (hotspot mode).
@@ -1007,23 +1038,42 @@ func handle(c net.Conn) {
 			appendLog("error: " + err.Error())
 			return
 		}
-		var offset int64
-		if st, _ := f.Stat(); st != nil && st.Size() <= h.Size {
-			offset = st.Size() // ponytail: resume keyed on name+size only; add a hash if files change in place
+		var have int64
+		if st, _ := f.Stat(); st != nil {
+			have = min(st.Size(), h.Size)
 		}
-		f.Truncate(offset)
-		f.Seek(offset, io.SeekStart)
-		if json.NewEncoder(c).Encode(map[string]int64{"offset": offset}) != nil {
+		offer := fileOffer{Offset: have, Delta: h.Delta}
+		if h.Delta {
+			if offer.Sums, err = blockSums(f, have); err != nil {
+				f.Close()
+				appendLog("error: " + err.Error())
+				return
+			}
+		} else { // old sender: plain resume from the end of the partial file
+			f.Truncate(have)
+			f.Seek(have, io.SeekStart)
+		}
+		if json.NewEncoder(c).Encode(offer) != nil {
 			f.Close()
 			return
 		}
-		appendLog(fmt.Sprintf("receiving %s (%s) from %s at %d%%", name, humanBytes(float64(h.Size)), h.From, offset*100/max(h.Size, 1)))
+		appendLog(fmt.Sprintf("receiving %s (%s) from %s, %s already here", name, humanBytes(float64(h.Size)), h.From, humanBytes(float64(have))))
 		t := time.Now()
-		pr := newProgress(f, c, receiving, name, h.From, offset, h.Size)
-		n, err := io.CopyN(pr, r, h.Size-offset)
-		pr.done()
+		var n int64
+		if h.Delta {
+			pr := newProgress(f, c, receiving, name, h.From, 0, h.Size)
+			n, err = deltaRecv(r, f, h.Size, pr)
+			pr.done()
+		} else {
+			pr := newProgress(f, c, receiving, name, h.From, have, h.Size)
+			n, err = io.CopyN(pr, r, h.Size-have)
+			pr.done()
+			if err == nil && n != h.Size-have {
+				err = io.ErrUnexpectedEOF
+			}
+		}
 		f.Close()
-		if err != nil || n != h.Size-offset {
+		if err != nil {
 			appendLog("transfer interrupted, will resume: " + name)
 			return
 		}
@@ -1039,7 +1089,7 @@ func handle(c net.Conn) {
 			appendLog("error: " + err.Error())
 			return
 		}
-		appendFileLog("saved ", path, fmt.Sprintf(" in %s (%s/s)", time.Since(t).Round(time.Millisecond), humanBytes(float64(h.Size-offset)/time.Since(t).Seconds())))
+		appendFileLog("saved ", path, fmt.Sprintf(" in %s (%s/s)", time.Since(t).Round(time.Millisecond), humanBytes(float64(n)/time.Since(t).Seconds())))
 		if isUpdateFile(h.Name) {
 			if !passOK(h.Pass) {
 				appendLog("not installing " + path + " as an update: needs remote control on and the sender's passphrase")
