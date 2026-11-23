@@ -24,7 +24,7 @@ type peerInfo struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Addr string `json:"addr"`
-	Link link   `json:"link" jsonschema:"medium LANdrop uses to reach the peer: wired or wireless; switches to wired by itself while a cable path is up"`
+	Link string `json:"link" jsonschema:"medium LANdrop uses to reach the peer: wired or wireless; switches to wired by itself while a cable path is up"`
 }
 
 type diskOut struct {
@@ -272,7 +272,7 @@ func newMCPServer() *mcp.Server {
 		func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listOut, error) {
 			out := listOut{Peers: []peerInfo{}}
 			for _, p := range sortedPeers() {
-				out.Peers = append(out.Peers, peerInfo{ID: p.ID, Name: p.Name, Addr: p.Addr, Link: p.Link})
+				out.Peers = append(out.Peers, peerInfo{ID: p.ID, Name: p.Name, Addr: p.Addr, Link: p.Link.String()})
 			}
 			return nil, out, nil
 		})

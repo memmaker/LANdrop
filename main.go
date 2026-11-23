@@ -111,8 +111,6 @@ func (l link) String() string {
 	return "wireless"
 }
 
-func (l link) MarshalText() ([]byte, error) { return []byte(l.String()), nil }
-
 // path is one address a peer is heard at.
 type path struct {
 	seen time.Time

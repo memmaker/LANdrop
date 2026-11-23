@@ -40,6 +40,14 @@ func TestMCPPeersFanOut(t *testing.T) {
 	if _, bad := call("disk_free", map[string]any{"peers": []string{"Nobody"}}); !bad {
 		t.Fatal("unknown peer accepted")
 	}
+	mu.Lock()
+	peers["listed"] = &peer{beacon: beacon{ID: "listed", Name: "Listed"}, Addr: "10.0.0.9", Link: linkWired}
+	mu.Unlock()
+	defer func() { mu.Lock(); delete(peers, "listed"); mu.Unlock() }()
+	r, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "list_peers", Arguments: map[string]any{}})
+	if err != nil || r.IsError {
+		t.Fatalf("list_peers: %v %+v", err, r) // the output schema must match what the tool returns
+	}
 	if _, bad := call("exec", map[string]any{"peers": []string{"Me"}, "line": "true"}); !bad {
 		t.Fatal("remote-only tool accepted this machine")
 	}
