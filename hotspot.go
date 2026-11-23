@@ -55,6 +55,10 @@ type hotspotOS struct {
 	// linkLocal: discover peers over IPv6 link-local on this interface. Needed
 	// where a hotspot hands out no IPv4 addresses (a Mac's).
 	linkLocal func(ifname string) bool
+	// wired, optional: names of the interfaces that run over a cable. Peers
+	// are discovered on them over IPv6 link-local too (a direct cable has no
+	// DHCP), and a path over them beats Wi-Fi.
+	wired func() map[string]bool
 }
 
 // How long a client keeps trying to reach the host on the hotspot, and how

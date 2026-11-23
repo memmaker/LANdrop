@@ -15,6 +15,9 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 var platform = hotspotOS{
@@ -26,6 +29,32 @@ var platform = hotspotOS{
 	join:      joinHotspotOS,
 	forget:    forgetHotspotOS,
 	linkLocal: func(string) bool { return true },
+	wired:     ethernetAdapters,
+}
+
+// ethernetAdapters names the adapters of type Ethernet, by the friendly name
+// net.Interface uses on Windows.
+func ethernetAdapters() map[string]bool {
+	out := map[string]bool{}
+	size := uint32(16 << 10)
+	for {
+		buf := make([]byte, size)
+		first := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
+		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, windows.GAA_FLAG_SKIP_ANYCAST|windows.GAA_FLAG_SKIP_MULTICAST|windows.GAA_FLAG_SKIP_DNS_SERVER, 0, first, &size)
+		if err == windows.ERROR_BUFFER_OVERFLOW {
+			continue
+		}
+		if err != nil {
+			appendLog("adapter list error: " + err.Error())
+			return out
+		}
+		for a := first; a != nil; a = a.Next {
+			if a.IfType == windows.IF_TYPE_ETHERNET_CSMACD {
+				out[windows.UTF16PtrToString(a.FriendlyName)] = true
+			}
+		}
+		return out
+	}
 }
 
 // tetherScript starts or stops tethering, or does neither ("config"), as

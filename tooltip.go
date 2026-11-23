@@ -126,7 +126,7 @@ func (r *peerRow) MouseIn(e *desktop.MouseEvent) {
 	if p == nil {
 		return
 	}
-	showTip(p.Addr+"\n…", e.AbsolutePosition)
+	showTip(p.Addr+" ("+p.Link.String()+")\n…", e.AbsolutePosition)
 	tipPeer = p.ID
 	go func() {
 		line := ""
@@ -137,7 +137,7 @@ func (r *peerRow) MouseIn(e *desktop.MouseEvent) {
 		}
 		fyne.Do(func() {
 			if tipPeer == p.ID { // still hovering this peer
-				updateTip(p.Addr + "\n" + line)
+				updateTip(p.Addr + " (" + p.Link.String() + ")\n" + line)
 			}
 		})
 	}()

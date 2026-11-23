@@ -12,12 +12,28 @@ package main
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc
-#cgo LDFLAGS: -framework CoreWLAN -framework Foundation
+#cgo LDFLAGS: -framework CoreWLAN -framework Foundation -framework SystemConfiguration
 #import <CoreWLAN/CoreWLAN.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+// ethernetDevices returns the BSD names of the Ethernet interfaces (built-in,
+// USB and Thunderbolt adapters), one per line; the caller frees it.
+static char *ethernetDevices(void) {
+	NSMutableString *out = [NSMutableString string];
+	NSArray *all = CFBridgingRelease(SCNetworkInterfaceCopyAll());
+	for (id i in all) {
+		SCNetworkInterfaceRef ifc = (__bridge SCNetworkInterfaceRef)i;
+		NSString *bsd = (__bridge NSString *)SCNetworkInterfaceGetBSDName(ifc);
+		if (bsd && CFEqual(SCNetworkInterfaceGetInterfaceType(ifc), kSCNetworkInterfaceTypeEthernet)) {
+			[out appendFormat:@"%@\n", bsd];
+		}
+	}
+	return strdup(out.UTF8String);
+}
 
 // The parts of CoreWiFi's CWFInterface and CWFHostAPConfiguration used here.
 @interface NSObject (LANdropCoreWiFi)
@@ -115,6 +131,17 @@ var platform = hotspotOS{
 	stop:         stopHotspot,
 	join:         joinHotspotOS,
 	linkLocal:    func(name string) bool { return name == wifiDevice() || name == apInterface() },
+	wired:        ethernetDevices,
+}
+
+func ethernetDevices() map[string]bool {
+	c := C.ethernetDevices()
+	defer C.free(unsafe.Pointer(c))
+	out := map[string]bool{}
+	for _, name := range strings.Fields(C.GoString(c)) {
+		out[name] = true
+	}
+	return out
 }
 
 // How long the access point's interface may take to come up, and Wi-Fi to be

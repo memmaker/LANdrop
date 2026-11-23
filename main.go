@@ -90,9 +90,46 @@ const xferLayout = "2006-01-02_15-04-05"
 
 type peer struct {
 	beacon
-	Addr  string    // IPv4, or IPv6 link-local with its zone ("fe80::1%en0")
-	Seen  time.Time // last beacon
-	Seen4 time.Time // last beacon over IPv4
+	Addr  string          // best path: IPv4, or IPv6 link-local with its zone ("fe80::1%en0")
+	Link  link            // medium of Addr
+	Seen  time.Time       // last beacon
+	paths map[string]path // every address the peer was heard at recently; copied, never shared
+}
+
+// link is the medium a path runs over.
+type link int
+
+const (
+	linkWireless link = iota
+	linkWired
+)
+
+func (l link) String() string {
+	if l == linkWired {
+		return "wired"
+	}
+	return "wireless"
+}
+
+func (l link) MarshalText() ([]byte, error) { return []byte(l.String()), nil }
+
+// path is one address a peer is heard at.
+type path struct {
+	seen time.Time
+	link link
+	v4   bool
+}
+
+// rank orders paths: a cable beats Wi-Fi, then IPv4 beats IPv6 link-local.
+func (p path) rank() int {
+	r := 0
+	if p.link == linkWired {
+		r += 2
+	}
+	if p.v4 {
+		r++
+	}
+	return r
 }
 
 var (
@@ -220,7 +257,7 @@ func main() {
 			if p := sortedPeers(); i < len(p) {
 				r := o.(*peerRow)
 				r.id = p[i].ID
-				r.SetText(p[i].Name)
+				r.SetText(p[i].Name + "  · " + p[i].Link.String())
 			}
 		})
 	peerList.OnSelected = func(i widget.ListItemID) { selected = i }
@@ -589,9 +626,11 @@ func lastLog(n int) []string {
 // IPv4 is the normal case; v6 entries are IPv6 link-local, for links that hand
 // out no IPv4 address.
 type lanIface struct {
-	ifi net.Interface
-	ip  string
-	v6  bool
+	ifi  net.Interface
+	ip   string
+	net  *net.IPNet // the IPv4 subnet; nil for v6
+	v6   bool
+	link link
 }
 
 func lanIfaces() []lanIface {
@@ -601,12 +640,17 @@ func lanIfaces() []lanIface {
 		appendLog("network error: " + err.Error())
 		return nil
 	}
-	const want, skip = net.FlagUp | net.FlagMulticast, net.FlagLoopback | net.FlagPointToPoint
+	var wired map[string]bool
+	if platform.wired != nil {
+		wired = platform.wired()
+	}
+	const want, skip = net.FlagUp | net.FlagRunning | net.FlagMulticast, net.FlagLoopback | net.FlagPointToPoint
 	for _, ifi := range ifs {
 		if ifi.Flags&want != want || ifi.Flags&skip != 0 {
 			continue
 		}
 		var ip4, ip6 string
+		var net4 *net.IPNet
 		addrs, _ := ifi.Addrs()
 		for _, a := range addrs {
 			n, ok := a.(*net.IPNet)
@@ -615,16 +659,20 @@ func lanIfaces() []lanIface {
 			}
 			switch linkLocal := n.IP.IsLinkLocalUnicast(); {
 			case n.IP.To4() != nil && !linkLocal && ip4 == "":
-				ip4 = n.IP.String()
+				ip4, net4 = n.IP.String(), n
 			case n.IP.To4() == nil && linkLocal && ip6 == "":
 				ip6 = n.IP.String()
 			}
 		}
-		if ip4 != "" {
-			out = append(out, lanIface{ifi, ip4, false})
+		l := linkWireless
+		if wired[ifi.Name] {
+			l = linkWired
 		}
-		if ip6 != "" && platform.linkLocal != nil && platform.linkLocal(ifi.Name) {
-			out = append(out, lanIface{ifi, ip6, true})
+		if ip4 != "" {
+			out = append(out, lanIface{ifi, ip4, net4, false, l})
+		}
+		if ip6 != "" && (l == linkWired || platform.linkLocal != nil && platform.linkLocal(ifi.Name)) {
+			out = append(out, lanIface{ifi, ip6, nil, true, l})
 		}
 	}
 	return out
@@ -810,29 +858,54 @@ func readBeacons(c *net.UDPConn) {
 	}
 }
 
-// A peer heard over IPv4 this recently keeps its IPv4 address even when its
-// IPv6 beacons arrive too.
-const ipv4Fresh = 5 * time.Second
+// A path heard from this recently is usable; the best usable one is the peer's Addr.
+const pathFresh = 5 * time.Second
 
-// heard records a beacon from a peer. IPv4 wins while it works; the IPv6
-// link-local address takes over only when the peer is no longer heard on IPv4.
-func heard(b beacon, from *net.UDPAddr) {
-	now := time.Now()
-	p := &peer{beacon: b, Addr: from.IP.String(), Seen: now}
-	mu.Lock()
-	defer mu.Unlock()
-	if from.IP.To4() != nil {
-		p.Seen4 = now
-	} else {
-		if from.Zone != "" {
-			p.Addr += "%" + from.Zone
-		}
-		if old := peers[b.ID]; old != nil && now.Sub(old.Seen4) < ipv4Fresh {
-			p.Addr, p.Seen4 = old.Addr, old.Seen4
+// linkOf finds the medium a beacon arrived over: the interface named by its
+// IPv6 zone, or the one whose IPv4 subnet holds the sender.
+func linkOf(from *net.UDPAddr) link {
+	for _, l := range lanIfaces() {
+		if from.Zone != "" && l.v6 && l.ifi.Name == from.Zone || from.Zone == "" && l.net != nil && l.net.Contains(from.IP) {
+			return l.link
 		}
 	}
-	if old := peers[b.ID]; old != nil && old.Addr != p.Addr {
+	return linkWireless
+}
+
+// heard records a beacon from a peer and moves it to its best fresh path, so
+// a cable plugged in takes over within one beacon and Wi-Fi takes back over
+// once the cable's beacons stop. Ties keep the current path.
+func heard(b beacon, from *net.UDPAddr) {
+	now := time.Now()
+	addr := from.IP.String()
+	if from.IP.To4() == nil && from.Zone != "" {
+		addr += "%" + from.Zone
+	}
+	heardAt(b, addr, path{now, linkOf(from), from.IP.To4() != nil})
+}
+
+func heardAt(b beacon, addr string, at path) {
+	mu.Lock()
+	defer mu.Unlock()
+	old := peers[b.ID]
+	p := &peer{beacon: b, Seen: at.seen, paths: map[string]path{addr: at}}
+	if old != nil {
+		for a, q := range old.paths {
+			if a != addr && at.seen.Sub(q.seen) < pathFresh {
+				p.paths[a] = q
+			}
+		}
+	}
+	best := addr
+	for a, q := range p.paths {
+		if br := p.paths[best].rank(); q.rank() > br || q.rank() == br && old != nil && a == old.Addr {
+			best = a
+		}
+	}
+	p.Addr, p.Link = best, p.paths[best].link
+	if old != nil && old.Addr != p.Addr {
 		rememberAddr(old)
+		appendLog(fmt.Sprintf("%s: now via %s (%s)", b.Name, p.Addr, p.Link))
 	}
 	peers[b.ID] = p
 }

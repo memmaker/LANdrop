@@ -197,28 +197,29 @@ func TestModeFollowsHostBeacon(t *testing.T) {
 	}
 }
 
-// A peer heard on both IPv4 and IPv6 link-local keeps its IPv4 address; the
-// IPv6 address takes over only once IPv4 beacons stop (a hotspot without DHCP).
-func TestPeerPrefersIPv4(t *testing.T) {
+// A peer keeps its best fresh path: IPv4 over IPv6 link-local on the same
+// medium, a cable over Wi-Fi, and falls back once the better path goes quiet.
+func TestPeerPathRanking(t *testing.T) {
 	b := beacon{ID: "dual-peer", Name: "dual", Port: 1}
 	t.Cleanup(func() { mu.Lock(); delete(peers, b.ID); mu.Unlock() })
-	v4 := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 7)}
-	v6 := &net.UDPAddr{IP: net.ParseIP("fe80::1"), Zone: "en0"}
-
-	heard(b, v4)
-	heard(b, v6)
-	if p, _ := findPeer(b.ID); p.Addr != "10.0.0.7" {
-		t.Fatalf("addr = %s, want the IPv4 address while it is fresh", p.Addr)
+	now := time.Now()
+	wifi4 := path{now, linkWireless, true}
+	wifi6 := path{now, linkWireless, false}
+	cable6 := path{now, linkWired, false}
+	want := func(addr string, l link) {
+		t.Helper()
+		if p, _ := findPeer(b.ID); p.Addr != addr || p.Link != l {
+			t.Fatalf("path = %s %s, want %s %s", p.Addr, p.Link, addr, l)
+		}
 	}
-	mu.Lock()
-	peers[b.ID].Seen4 = time.Now().Add(-2 * ipv4Fresh) // IPv4 beacons stopped
-	mu.Unlock()
-	heard(b, v6)
-	if p, _ := findPeer(b.ID); p.Addr != "fe80::1%en0" {
-		t.Fatalf("addr = %s, want the IPv6 link-local address with its zone", p.Addr)
-	}
-	heard(b, v4)
-	if p, _ := findPeer(b.ID); p.Addr != "10.0.0.7" {
-		t.Fatalf("addr = %s, want IPv4 again once it is back", p.Addr)
-	}
+	heardAt(b, "10.0.0.7", wifi4)
+	heardAt(b, "fe80::1%wlan", wifi6)
+	want("10.0.0.7", linkWireless)
+	heardAt(b, "fe80::2%eth", cable6)
+	want("fe80::2%eth", linkWired)
+	heardAt(b, "10.0.0.7", wifi4)
+	want("fe80::2%eth", linkWired)
+	later := path{now.Add(2 * pathFresh), linkWireless, true} // cable unplugged
+	heardAt(b, "10.0.0.7", later)
+	want("10.0.0.7", linkWireless)
 }

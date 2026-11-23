@@ -13,7 +13,10 @@ missing, LANdrop is not running here or the server is not registered
 A peer obeys control requests only with **Allow Remote Control** on and the
 same **passphrase** as this machine. Peers: `list_peers`; the id is
 `HOST-<pid>` and changes on every restart, so address peers by **name**
-(e.g. `Zephyr`) unless two instances briefly overlap after a restart.
+(e.g. `Zephyr`) unless two instances briefly overlap after a restart. Each peer's `link` says
+whether LANdrop reaches it `wired` or `wireless`; a cable path (even a direct
+cable with only link-local addresses) wins automatically within ~2 s, running
+transfers stay on the path they started on.
 
 ## Tools
 
