@@ -655,8 +655,10 @@ func lanIfaces() []lanIface {
 			if !ok {
 				continue
 			}
+			// IPv4 link-local (169.254/16) only on a cable: a direct cable has
+			// no DHCP, and Windows may have IPv6 off on it.
 			switch linkLocal := n.IP.IsLinkLocalUnicast(); {
-			case n.IP.To4() != nil && !linkLocal && ip4 == "":
+			case n.IP.To4() != nil && (!linkLocal || wired[ifi.Name]) && ip4 == "":
 				ip4, net4 = n.IP.String(), n
 			case n.IP.To4() == nil && linkLocal && ip6 == "":
 				ip6 = n.IP.String()
