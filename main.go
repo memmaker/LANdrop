@@ -861,11 +861,14 @@ func readBeacons(c *net.UDPConn) {
 // A path heard from this recently is usable; the best usable one is the peer's Addr.
 const pathFresh = 5 * time.Second
 
-// linkOf finds the medium a beacon arrived over: the interface named by its
-// IPv6 zone, or the one whose IPv4 subnet holds the sender.
+// linkOf finds the medium a beacon arrived over: the interface whose IPv4
+// subnet holds the sender, or the one named by an IPv6 sender's zone. Family
+// decides, not the zone: a dual-stack socket on Windows reports an IPv4 sender
+// as IPv4-mapped with a zone, on an interface that may have IPv6 off.
 func linkOf(from *net.UDPAddr) link {
+	v4 := from.IP.To4() != nil
 	for _, l := range lanIfaces() {
-		if from.Zone != "" && l.v6 && l.ifi.Name == from.Zone || from.Zone == "" && l.net != nil && l.net.Contains(from.IP) {
+		if v4 && l.net != nil && l.net.Contains(from.IP) || !v4 && l.v6 && l.ifi.Name == from.Zone {
 			return l.link
 		}
 	}
