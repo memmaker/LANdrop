@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ctrlListener starts a handle() loop on loopback and returns a peer pointing at it.
@@ -204,5 +205,49 @@ func TestExecShells(t *testing.T) {
 	}
 	if r := runExec(execArgs{Shell: shellCmd, Line: "echo"}, "tester"); r.OK || r.Err == "" {
 		t.Errorf("cmd on macOS accepted: %+v", r)
+	}
+}
+
+// A push whose connections are dropped mid-file reconnects and finishes: the
+// interrupted file resumes, the result is an exact copy.
+func TestPushReconnects(t *testing.T) {
+	self.Name = "tester"
+	remoteOn, remotePw = true, "secret"
+	p := ctrlListener(t)
+	p.ID = "reconnect-peer"
+	mu.Lock()
+	peers[p.ID] = p
+	mu.Unlock()
+	t.Cleanup(func() { mu.Lock(); delete(peers, p.ID); mu.Unlock() })
+
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "big.bin"), filepath.Join(dir, "copy.bin")
+	data := make([]byte, 512<<20)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	if err := os.WriteFile(src, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	go func() { // drop every connection once bytes move
+		for range 200 {
+			time.Sleep(10 * time.Millisecond)
+			xferMu.Lock()
+			moving := false
+			for pr := range xfers {
+				moving = moving || pr.n.Load() > 0
+			}
+			xferMu.Unlock()
+			if moving {
+				interruptTransfers()
+				return
+			}
+		}
+	}()
+	if _, err := push(p, src, dst, syncOpts{Mode: syncAdditive, Conns: 1}); err != nil {
+		t.Fatalf("push after a dropped connection: %v", err)
+	}
+	if got, _ := os.ReadFile(dst); !bytes.Equal(got, data) {
+		t.Fatalf("copy differs: %d bytes, want %d", len(got), len(data))
 	}
 }

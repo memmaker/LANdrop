@@ -946,6 +946,11 @@ type progress struct {
 	of    int64
 	conns map[net.Conn]struct{} // connections carrying it (several for a parallel folder copy); guarded by xferMu
 	moved atomic.Int64          // when bytes last moved (unix nanoseconds), for the stall watchdog
+	// dropWhy is why the watchdog dropped the connections (string), so the
+	// transfer's error names the cause instead of "use of closed network connection".
+	dropWhy    atomic.Value
+	waitLogged atomic.Bool  // the watchdog logged that it is waiting on a reachable peer, this stall
+	slowLogged atomic.Int64 // when a slow disk was last logged (unix nanoseconds)
 	// cancelled is set by the Cancel button, to tell a user's cancel from a
 	// connection that was dropped and should resume.
 	cancelled atomic.Bool
@@ -1037,6 +1042,7 @@ func (p *progress) add(n int64) {
 	done := p.n.Add(n)
 	if n > 0 {
 		p.moved.Store(time.Now().UnixNano())
+		p.waitLogged.Store(false)
 	}
 	if gui && (time.Since(p.last) > 100*time.Millisecond || done == p.of) {
 		p.last = time.Now()
@@ -1094,7 +1100,7 @@ func send(p *peer, h header, body *os.File) error {
 		if pr.cancelled.Load() {
 			return errCancelled
 		}
-		return err
+		return pr.dropCause(err)
 	}
 	if _, err := body.Seek(off.Offset, io.SeekStart); err != nil {
 		return err
@@ -1106,7 +1112,7 @@ func send(p *peer, h header, body *os.File) error {
 	if pr.cancelled.Load() {
 		return errCancelled
 	}
-	return err
+	return pr.dropCause(err)
 }
 
 var errCancelled = errors.New("cancelled")
@@ -1152,24 +1158,96 @@ func sendFileRetry(to *peer, h header, f *os.File) error {
 	}
 }
 
-// A transfer that moves no bytes for this long is on a dead connection: its
-// peer changed network or vanished, which TCP alone takes minutes to notice.
-var stallTimeout = 10 * time.Second // var: tests shorten it
+// A transfer that moves no bytes for stallTimeout while its peer is no longer
+// heard at the connection's address is on a dead connection: the peer changed
+// network or vanished, which TCP alone takes minutes to notice. While the peer
+// is still heard there, the stall is a slow disk on one side (a cheap SSD
+// stops writing for seconds once its cache is full), so the watchdog waits,
+// up to hardStall.
+var ( // vars: tests shorten them
+	stallTimeout = 10 * time.Second
+	hardStall    = 2 * time.Minute
+)
 
-// watchStalls drops the connection of every stalled transfer, so the sender
-// resumes it over whatever network reaches the peer now.
+// slowDisk: one block read or write taking this long is logged as the cause of
+// a slow or stalled transfer.
+const slowDisk = 2 * time.Second
+
+// diskIO runs one block read or write of transfer p and logs it when the disk
+// took slowDisk or longer, at most every 30 s per transfer.
+func (p *progress) diskIO(what string, off int64, op func() error) error {
+	t := time.Now()
+	err := op()
+	if d := time.Since(t); d >= slowDisk && p != nil {
+		now, last := time.Now().UnixNano(), p.slowLogged.Load()
+		if now-last > int64(30*time.Second) && p.slowLogged.CompareAndSwap(last, now) {
+			appendLog(fmt.Sprintf("%s: this machine's disk took %s to %s one block at %s; the transfer waits for it", p.name, d.Round(time.Millisecond), what, humanBytes(float64(off))))
+		}
+	}
+	return err
+}
+
+// heardIPs are the addresses (without zone) every peer was heard at within
+// pathFresh.
+func heardIPs() map[string]bool {
+	mu.Lock()
+	defer mu.Unlock()
+	out := map[string]bool{}
+	for _, p := range peers {
+		for a, q := range p.paths {
+			if time.Since(q.seen) < pathFresh {
+				out[strings.SplitN(a, "%", 2)[0]] = true
+			}
+		}
+	}
+	return out
+}
+
+// watchStalls drops the connections of every transfer stalled on a dead
+// connection, so it resumes over whatever network reaches the peer now.
 func watchStalls() {
 	for ; ; time.Sleep(2 * time.Second) {
+		heard := heardIPs()
 		xferMu.Lock()
 		for p := range xfers {
-			if len(p.conns) > 0 && time.Since(time.Unix(0, p.moved.Load())) > stallTimeout {
-				appendLog(p.name + " stalled, reconnecting")
-				p.moved.Store(time.Now().UnixNano()) // once per stall
-				p.dropConns()
+			idle := time.Since(time.Unix(0, p.moved.Load()))
+			if len(p.conns) == 0 || idle <= stallTimeout {
+				continue
 			}
+			var gone []string
+			for c := range p.conns {
+				if ip := c.RemoteAddr().(*net.TCPAddr).IP.String(); !heard[ip] {
+					gone = append(gone, ip)
+				}
+			}
+			why := ""
+			switch {
+			case len(gone) > 0:
+				why = fmt.Sprintf("no bytes for %s and %s is no longer heard at %s", idle.Round(time.Second), p.peer, strings.Join(gone, ", "))
+			case idle > hardStall:
+				why = fmt.Sprintf("no bytes for %s although %s is still reachable", idle.Round(time.Second), p.peer)
+			default:
+				if !p.waitLogged.Swap(true) {
+					appendLog(fmt.Sprintf("%s: no bytes for %s, but %s is still reachable; waiting (a slow disk on either side?)", p.name, idle.Round(time.Second), p.peer))
+				}
+				continue
+			}
+			appendLog(p.name + " stalled: " + why + "; dropping its connections so it resumes")
+			p.dropWhy.Store(why)
+			p.moved.Store(time.Now().UnixNano()) // once per stall
+			p.dropConns()
 		}
 		xferMu.Unlock()
 	}
+}
+
+// dropCause wraps err, a transfer's failure, with why the watchdog dropped its
+// connections, if it did.
+func (p *progress) dropCause(err error) error {
+	if why, ok := p.dropWhy.Load().(string); ok && err != nil {
+		return fmt.Errorf("%w (connection dropped: %s)", err, why)
+	}
+	return err
 }
 
 // interruptTransfers drops the connection of every running transfer, so both
@@ -1270,21 +1348,21 @@ func handle(c net.Conn) {
 		appendLog(fmt.Sprintf("receiving %s (%s) from %s, %s already here", name, humanBytes(float64(h.Size)), h.From, humanBytes(float64(have))))
 		t := time.Now()
 		var n int64
+		var pr *progress
 		if h.Stream {
-			pr := newProgress(f, c, receiving, name, part, h.From, 0, h.Size)
+			pr = newProgress(f, c, receiving, name, part, h.From, 0, h.Size)
 			n, err = deltaRecv(r, c, f, h.Size, pr)
-			pr.done()
 		} else {
-			pr := newProgress(f, c, receiving, name, part, h.From, have, h.Size)
+			pr = newProgress(f, c, receiving, name, part, h.From, have, h.Size)
 			n, err = io.CopyN(pr, r, h.Size-have)
-			pr.done()
 			if err == nil && n != h.Size-have {
 				err = io.ErrUnexpectedEOF
 			}
 		}
+		pr.done()
 		f.Close()
 		if err != nil {
-			appendLog("transfer interrupted, will resume: " + name)
+			appendLog(fmt.Sprintf("%s from %s interrupted, will resume: %v", name, h.From, pr.dropCause(err)))
 			return
 		}
 		path := filepath.Join(dir, name)

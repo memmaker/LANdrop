@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -109,6 +110,67 @@ func TestStalledSendIsDropped(t *testing.T) {
 		}
 	case <-time.After(8 * time.Second):
 		t.Fatal("stalled send was not dropped")
+	}
+}
+
+// A stall while the peer is still heard at the connection's address is a slow
+// disk, not a dead connection: the watchdog waits, and drops only after
+// hardStall, naming why.
+func TestStallWithReachablePeerWaits(t *testing.T) {
+	self.Name = "tester"
+	stallTimeout, hardStall = 300*time.Millisecond, 2*time.Second
+	t.Cleanup(func() { stallTimeout, hardStall = 10*time.Second, 2*time.Minute })
+	go watchStalls()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() { // a receiver whose disk "hangs": grants offset 0, then never reads
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		c.Write([]byte("{\"offset\":0}\n"))
+		time.Sleep(time.Minute)
+	}()
+	b := beacon{ID: "slow-disk", Port: ln.Addr().(*net.TCPAddr).Port, Name: "slowdisk"}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() { // keep the peer heard at 127.0.0.1
+		for {
+			heardAt(b, "127.0.0.1", path{time.Now(), linkWired, true})
+			select {
+			case <-stop:
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+	}()
+	t.Cleanup(func() { mu.Lock(); delete(peers, b.ID); mu.Unlock() })
+	p := &peer{Addr: "127.0.0.1", beacon: b}
+
+	src := filepath.Join(t.TempDir(), "src")
+	f, _ := os.Create(src)
+	defer f.Close()
+	size := int64(256 << 20)
+	f.Truncate(size)
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- send(p, header{Type: "file", From: "tester", Name: "slow.bin", Size: size}, f) }()
+	select {
+	case err := <-done:
+		if time.Since(start) < hardStall {
+			t.Fatalf("dropped after %s, before hardStall, while the peer was reachable: %v", time.Since(start), err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "still reachable") {
+			t.Fatalf("err = %v, want it to name why the connection was dropped", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("stall was never dropped")
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -60,7 +61,7 @@ type peerSync struct {
 	sent int64 // file bytes that crossed the network
 	path string
 	size int64
-	err  bool
+	err  error // first session failure
 }
 
 var (
@@ -88,12 +89,18 @@ func joinSync(c net.Conn, a sessionArgs, dir direction, peer string) *peerSync {
 	return ps
 }
 
-// leaveSync detaches session c; the last one ends the row and logs.
-func leaveSync(c net.Conn, a sessionArgs, peer string, ps *peerSync, sent int64, failed bool, verb, dir string) {
+// leaveSync detaches session c, logging why it failed if it did; the last one
+// ends the row and logs.
+func leaveSync(c net.Conn, a sessionArgs, peer string, ps *peerSync, sent int64, err error, verb, dir string) {
 	ps.pr.removeConn(c)
+	if err != nil {
+		appendLog(fmt.Sprintf("%s: session with %s failed: %v", ps.pr.name, peer, ps.pr.dropCause(err)))
+	}
 	peerSyncMu.Lock()
 	ps.sent += sent
-	ps.err = ps.err || failed
+	if ps.err == nil {
+		ps.err = err
+	}
 	ps.refs--
 	last := ps.refs == 0
 	if last {
@@ -104,7 +111,7 @@ func leaveSync(c net.Conn, a sessionArgs, peer string, ps *peerSync, sent int64,
 		return
 	}
 	ps.pr.done()
-	if !ps.err {
+	if ps.err == nil {
 		logCopied(verb, ps.path, dir, peer, ps.size, ps.sent)
 	}
 }
@@ -184,26 +191,30 @@ func recvInto(r io.Reader, w io.Writer, path string, size, mtime int64, pr *prog
 func serveIncoming(c net.Conn, r *bufio.Reader, a sessionArgs, from string) {
 	ps := joinSync(c, a, receiving, from)
 	var sent int64
-	failed := false
+	var failed error
 	defer func() { leaveSync(c, a, from, ps, sent, failed, "received ", " from ") }()
 	for {
 		var q fileReq
 		if err := readFrame(r, &q); err != nil {
-			failed = err != io.EOF
+			if err != io.EOF {
+				failed = err
+			}
 			return
 		}
 		if err := writeFrame(c, fileAck{}); err != nil {
-			failed = true
+			failed = err
 			return
 		}
 		n, err := recvInto(r, c, expandHome(q.Path), q.Size, q.Mtime, ps.pr)
 		sent += n
 		d := fileDone{Sent: n}
 		if err != nil {
-			d.Err, failed = err.Error(), true
+			d.Err, failed = err.Error(), fmt.Errorf("%s: %w", filepath.Base(q.Path), err)
 		}
-		if writeFrame(c, d) != nil || err != nil {
-			failed = true
+		if werr := writeFrame(c, d); werr != nil || err != nil {
+			if failed == nil {
+				failed = werr
+			}
 			return
 		}
 	}
@@ -213,18 +224,20 @@ func serveIncoming(c net.Conn, r *bufio.Reader, a sessionArgs, from string) {
 func serveOutgoing(c net.Conn, r *bufio.Reader, a sessionArgs, to string) {
 	ps := joinSync(c, a, sending, to)
 	var sent int64
-	failed := false
+	var failed error
 	defer func() { leaveSync(c, a, to, ps, sent, failed, "sent ", " to ") }()
 	for {
 		var q fileReq
 		if err := readFrame(r, &q); err != nil {
-			failed = err != io.EOF
+			if err != io.EOF {
+				failed = err
+			}
 			return
 		}
 		n, err := sendOne(c, r, expandHome(q.Path), ps.pr)
 		sent += n
 		if err != nil {
-			failed = true
+			failed = fmt.Errorf("%s: %w", filepath.Base(q.Path), err)
 			return
 		}
 	}
@@ -293,8 +306,43 @@ func copyFiles(p *peer, op sessionOp, a sessionArgs, jobs []fileJob, conns int, 
 	return sent.Load(), first
 }
 
-// runSession opens one session and copies files from queue until it is empty.
+// fileError is a failure of the file itself (reported by the peer, or a local
+// open), not of the connection: reconnecting does not help.
+type fileError struct{ error }
+
+func (e fileError) Unwrap() error { return e.error }
+
+// runSession copies files from queue over one session until it is empty. A
+// lost connection is reopened at the peer's current address and the
+// interrupted file resumes (delta copy), for up to resumeWindow without
+// progress.
 func runSession(p *peer, op sessionOp, a sessionArgs, queue <-chan fileJob, pr *progress, sent *atomic.Int64, failed *atomic.Bool) error {
+	var cur *fileJob // the file being copied when the connection was lost
+	deadline, reached := time.Now().Add(resumeWindow), pr.n.Load()
+	for {
+		err := session(p, op, a, queue, &cur, pr, sent, failed)
+		var fe fileError
+		var pe *fs.PathError // a local disk failure (pull): no connection problem either
+		if err == nil || pr.cancelled.Load() || failed.Load() || errors.As(err, &fe) || errors.As(err, &pe) {
+			return err
+		}
+		if n := pr.n.Load(); n > reached {
+			reached, deadline = n, time.Now().Add(resumeWindow)
+		}
+		if time.Now().After(deadline) {
+			return pr.dropCause(err)
+		}
+		appendLog(fmt.Sprintf("%s: connection to %s lost (%v), reconnecting", pr.name, p.Name, pr.dropCause(err)))
+		time.Sleep(2 * time.Second)
+		if q, err := findPeer(p.ID); err == nil {
+			p = q // its best path now
+		}
+	}
+}
+
+// session opens one connection and copies *cur, then files from queue. It
+// leaves the file in progress in *cur when the connection fails.
+func session(p *peer, op sessionOp, a sessionArgs, queue <-chan fileJob, cur **fileJob, pr *progress, sent *atomic.Int64, failed *atomic.Bool) error {
 	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
 	if err != nil {
 		return err
@@ -316,20 +364,27 @@ func runSession(p *peer, op sessionOp, a sessionArgs, queue <-chan fileJob, pr *
 		return err
 	}
 	if !ack.OK {
-		return errors.New(ack.Err)
+		return fileError{errors.New(ack.Err)}
 	}
 	r := bufio.NewReader(io.MultiReader(dec.Buffered(), c))
-	for j := range queue {
+	for {
+		if *cur == nil {
+			j, ok := <-queue
+			if !ok {
+				return nil
+			}
+			*cur = &j
+		}
 		if failed.Load() || pr.cancelled.Load() {
 			return nil
 		}
-		n, err := copyJob(c, r, op, j, pr)
+		n, err := copyJob(c, r, op, **cur, pr)
 		sent.Add(n)
 		if err != nil {
-			return fmt.Errorf("%s: %w", filepath.Base(j.Local), err)
+			return fmt.Errorf("%s: %w", filepath.Base((*cur).Local), err)
 		}
+		*cur = nil
 	}
-	return nil
 }
 
 // copyJob is the client side of one file in a session.
@@ -346,14 +401,14 @@ func copyJob(c net.Conn, r io.Reader, op sessionOp, j fileJob, pr *progress) (in
 		return 0, err
 	}
 	if a.Err != "" {
-		return 0, errors.New(a.Err)
+		return 0, fileError{errors.New(a.Err)}
 	}
 	if op == opPullFiles {
 		return recvInto(r, c, j.Local, a.Size, a.Mtime, pr)
 	}
 	f, err := os.Open(j.Local)
 	if err != nil {
-		return 0, err
+		return 0, fileError{err}
 	}
 	defer f.Close()
 	if _, err := deltaSend(r, c, f, j.Size, pr); err != nil {
@@ -364,7 +419,7 @@ func copyJob(c net.Conn, r io.Reader, op sessionOp, j fileJob, pr *progress) (in
 		return 0, err
 	}
 	if d.Err != "" {
-		return d.Sent, errors.New(d.Err)
+		return d.Sent, fileError{errors.New(d.Err)}
 	}
 	return d.Sent, nil
 }

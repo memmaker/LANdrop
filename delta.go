@@ -46,7 +46,11 @@ func deltaSend(r io.Reader, w io.Writer, src io.ReaderAt, size int64, pr *progre
 	var theirs [sha256.Size]byte
 	for i := 0; int64(i)*deltaBlock < size; i++ {
 		off := int64(i) * deltaBlock
-		n, err := src.ReadAt(buf[:min(deltaBlock, size-off)], off)
+		var n int
+		err := pr.diskIO("read", off, func() (err error) {
+			n, err = src.ReadAt(buf[:min(deltaBlock, size-off)], off)
+			return err
+		})
 		if err != nil && err != io.EOF {
 			return sent, err
 		}
@@ -94,7 +98,7 @@ func deltaRecv(r io.Reader, w io.Writer, f *os.File, size int64, pr *progress) (
 	have := min(st.Size(), size)
 	count := int((have + deltaBlock - 1) / deltaBlock)
 	hashed := make(chan error, 1)
-	go func() { hashed <- sendSums(w, f, have, count) }()
+	go func() { hashed <- sendSums(w, f, have, count, pr) }()
 
 	buf := make([]byte, deltaBlock)
 	var got int64
@@ -121,7 +125,7 @@ func deltaRecv(r io.Reader, w io.Writer, f *os.File, size int64, pr *progress) (
 			if _, err := io.ReadFull(r, buf[:n]); err != nil {
 				return got, err
 			}
-			if _, err := f.WriteAt(buf[:n], off); err != nil {
+			if err := pr.diskIO("write", off, func() error { _, err := f.WriteAt(buf[:n], off); return err }); err != nil {
 				return got, err
 			}
 			got += n
@@ -134,7 +138,7 @@ func deltaRecv(r io.Reader, w io.Writer, f *os.File, size int64, pr *progress) (
 // have bytes of f. If reading f fails, the remaining sums are zeros (no block
 // matches, so the sender sends them all) and the read error is returned once
 // the copy is done.
-func sendSums(w io.Writer, f io.ReaderAt, have int64, count int) error {
+func sendSums(w io.Writer, f io.ReaderAt, have int64, count int, pr *progress) error {
 	bw := bufio.NewWriter(w)
 	var cnt [4]byte
 	binary.BigEndian.PutUint32(cnt[:], uint32(count))
@@ -147,7 +151,11 @@ func sendSums(w io.Writer, f io.ReaderAt, have int64, count int) error {
 		var s [sha256.Size]byte
 		if readErr == nil {
 			off := int64(i) * deltaBlock
-			n, err := f.ReadAt(buf[:min(deltaBlock, have-off)], off)
+			var n int
+			err := pr.diskIO("read", off, func() (err error) {
+				n, err = f.ReadAt(buf[:min(deltaBlock, have-off)], off)
+				return err
+			})
 			if err != nil && err != io.EOF {
 				readErr = err
 			} else {
