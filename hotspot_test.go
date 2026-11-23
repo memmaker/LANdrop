@@ -223,3 +223,14 @@ func TestPeerPathRanking(t *testing.T) {
 	heardAt(b, "10.0.0.7", later)
 	want("10.0.0.7", linkWireless)
 }
+
+// A beacon from an address on none of our networks is no path: replies would
+// leave by the default route.
+func TestOffNetSenderIgnored(t *testing.T) {
+	b := beacon{ID: "offnet-peer", Name: "offnet", Port: 1}
+	t.Cleanup(func() { mu.Lock(); delete(peers, b.ID); mu.Unlock() })
+	heard(b, &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5)}) // TEST-NET-3
+	if _, err := findPeer(b.ID); err == nil {
+		t.Fatal("off-net sender registered as a peer")
+	}
+}

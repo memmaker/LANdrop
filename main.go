@@ -626,7 +626,7 @@ func lastLog(n int) []string {
 type lanIface struct {
 	ifi  net.Interface
 	ip   string
-	net  *net.IPNet // the IPv4 subnet; nil for v6
+	nets []*net.IPNet // every IPv4 subnet on the interface (it may have several); nil for v6
 	v6   bool
 	link link
 }
@@ -648,7 +648,7 @@ func lanIfaces() []lanIface {
 			continue
 		}
 		var ip4, ip6 string
-		var net4 *net.IPNet
+		var nets4 []*net.IPNet
 		addrs, _ := ifi.Addrs()
 		for _, a := range addrs {
 			n, ok := a.(*net.IPNet)
@@ -657,9 +657,12 @@ func lanIfaces() []lanIface {
 			}
 			// IPv4 link-local (169.254/16) only on a cable: a direct cable has
 			// no DHCP, and Windows may have IPv6 off on it.
+			if n.IP.To4() != nil && (!n.IP.IsLinkLocalUnicast() || wired[ifi.Name]) {
+				nets4 = append(nets4, n)
+			}
 			switch linkLocal := n.IP.IsLinkLocalUnicast(); {
 			case n.IP.To4() != nil && (!linkLocal || wired[ifi.Name]) && ip4 == "":
-				ip4, net4 = n.IP.String(), n
+				ip4 = n.IP.String()
 			case n.IP.To4() == nil && linkLocal && ip6 == "":
 				ip6 = n.IP.String()
 			}
@@ -669,7 +672,7 @@ func lanIfaces() []lanIface {
 			l = linkWired
 		}
 		if ip4 != "" {
-			out = append(out, lanIface{ifi, ip4, net4, false, l})
+			out = append(out, lanIface{ifi, ip4, nets4, false, l})
 		}
 		if ip6 != "" && (l == linkWired || platform.linkLocal != nil && platform.linkLocal(ifi.Name)) {
 			out = append(out, lanIface{ifi, ip6, nil, true, l})
@@ -865,15 +868,24 @@ const pathFresh = 5 * time.Second
 // subnet holds the sender, or the one named by an IPv6 sender's zone. Family
 // decides, not the zone: a dual-stack socket on Windows reports an IPv4 sender
 // as IPv4-mapped with a zone, on an interface that may have IPv6 off.
-func linkOf(from *net.UDPAddr) link {
+// ok is false for a sender on none of our networks: replies to it would leave
+// by the default route and never arrive, so it is no path.
+func linkOf(from *net.UDPAddr) (l link, ok bool) {
 	v4 := from.IP.To4() != nil
-	for _, l := range lanIfaces() {
-		if v4 && l.net != nil && l.net.Contains(from.IP) || !v4 && l.v6 && l.ifi.Name == from.Zone {
-			return l.link
+	for _, i := range lanIfaces() {
+		if !v4 && i.v6 && i.ifi.Name == from.Zone {
+			return i.link, true
+		}
+		for _, n := range i.nets {
+			if v4 && n.Contains(from.IP) {
+				return i.link, true
+			}
 		}
 	}
-	return linkWireless
+	return linkWireless, false
 }
+
+var offNet = errLog{} // guarded by mu
 
 // heard records a beacon from a peer and moves it to its best fresh path, so
 // a cable plugged in takes over within one beacon and Wi-Fi takes back over
@@ -884,7 +896,17 @@ func heard(b beacon, from *net.UDPAddr) {
 	if from.IP.To4() == nil && from.Zone != "" {
 		addr += "%" + from.Zone
 	}
-	heardAt(b, addr, path{now, linkOf(from), from.IP.To4() != nil})
+	l, ok := linkOf(from)
+	var err error
+	if !ok {
+		err = fmt.Errorf("%s is on none of this machine's networks; ignoring that address (two subnets on one adapter?)", addr)
+	}
+	mu.Lock()
+	offNet.note(b.Name+" at "+addr, err)
+	mu.Unlock()
+	if ok {
+		heardAt(b, addr, path{now, l, from.IP.To4() != nil})
+	}
 }
 
 func heardAt(b beacon, addr string, at path) {

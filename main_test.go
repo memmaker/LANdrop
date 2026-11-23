@@ -50,7 +50,17 @@ func TestFileRoundTrip(t *testing.T) {
 // A beacon sent straight to a machine (not multicast) must register the sender
 // as a peer at the address it came from.
 func TestDirectBeacon(t *testing.T) {
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	var ip net.IP // a LAN address: senders on none of our networks are ignored
+	for _, l := range lanIfaces() {
+		if !l.v6 {
+			ip = net.ParseIP(l.ip)
+			break
+		}
+	}
+	if ip == nil {
+		t.Skip("no IPv4 LAN interface")
+	}
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +72,7 @@ func TestDirectBeacon(t *testing.T) {
 	t.Cleanup(func() { mu.Lock(); delete(peers, "direct-peer"); mu.Unlock() })
 	for i := 0; i < 100; i++ {
 		if p, err := findPeer("direct-peer"); err == nil {
-			if p.Addr != "127.0.0.1" || p.Port != 4242 {
+			if p.Addr != ip.String() || p.Port != 4242 {
 				t.Fatalf("peer = %+v", p)
 			}
 			return
