@@ -1216,8 +1216,8 @@ func watchStalls() {
 			}
 			var gone []string
 			for c := range p.conns {
-				if ip := c.RemoteAddr().(*net.TCPAddr).IP.String(); !heard[ip] {
-					gone = append(gone, ip)
+				if t, ok := c.RemoteAddr().(*net.TCPAddr); ok && !heard[t.IP.String()] {
+					gone = append(gone, t.IP.String())
 				}
 			}
 			why := ""
