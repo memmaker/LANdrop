@@ -36,7 +36,7 @@ All builds at once: `status {"peers": ["AirForceOne", "Workhorse", "Zephyr"]}`.
   double, down/up for drags, scroll) at `x`,`y` = pixel / screenshot size
   (0..1), plus `text`/`key`.
 - `clipboard {peers, text?}` reads, or sets then reads, the text clipboard.
-- `open_screen {peers}` opens a viewer window here, for the human.
+- `open_screen {peers}` opens a viewer window here, for the human; empty peers or this machine's name shows its own screen (loopback).
 - `push`/`pull` are delta copies patched in place; `sent` in the
   reply is what crossed the network (0 = already identical).
   Both take folders too: `mode` `additive` (default, never deletes) or

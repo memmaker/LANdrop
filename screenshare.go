@@ -413,8 +413,13 @@ func sameTile(a, b *image.RGBA, t image.Rectangle) bool {
 // ---- viewer ----
 
 // openScreen connects to p's screen and shows it in a new window with full
-// mouse and keyboard control.
+// mouse and keyboard control. A nil p is this machine, over loopback.
 func openScreen(p *peer) {
+	if p == nil {
+		mu.Lock()
+		p = &peer{beacon: self, Addr: "127.0.0.1"}
+		mu.Unlock()
+	}
 	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
 	if err != nil {
 		appendLog("screen sharing: " + err.Error())

@@ -398,8 +398,8 @@ func newMCPServer() *mcp.Server {
 		})
 
 	addPeersTool(s, &mcp.Tool{Name: "open_screen",
-		Description: "Open a screen-sharing window on this machine showing a peer's screen with full mouse and keyboard control and a shared clipboard, for the person at this machine (an agent uses screenshot and send_input instead). Several windows to different peers can be open; the focused one gets the keyboard. Returns at once; failures appear in the log."},
-		func(_ peerIn, p *peer) (ctrlResp, error) {
+		Description: "Open a screen-sharing window on this machine showing a peer's screen (or this machine's own, over loopback, when peers is empty or names this machine) with full mouse and keyboard control and a shared clipboard, for the person at this machine (an agent uses screenshot and send_input instead). Several windows to different peers can be open; the focused one gets the keyboard. Returns at once; failures appear in the log."},
+		func(_ localTargetIn, p *peer) (ctrlResp, error) {
 			if !gui {
 				return ctrlResp{}, fmt.Errorf("no window: LANdrop runs without its GUI")
 			}
