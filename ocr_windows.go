@@ -79,7 +79,7 @@ func startOCR() error {
 		return err
 	}
 	script := filepath.Join(dir, "ocr.ps1")
-	if err := os.WriteFile(script, []byte("﻿"+ocrScript), 0o600); err != nil {
+	if err := os.WriteFile(script, []byte("\ufeff"+ocrScript), 0o600); err != nil {
 		return err
 	}
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script)
