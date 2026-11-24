@@ -143,9 +143,9 @@ func (c *clipSync) set(t string) {
 
 // ---- host ----
 
-// serveScreen runs one sharing session on c until the viewer leaves, remote
-// control is switched off, or the kill switch fires. The OK reply is already sent.
-func serveScreen(c net.Conn, r *bufio.Reader, from string) {
+// serveScreen runs one sharing session on c until the viewer leaves, allowed
+// turns false (remote control off, for peers), or the kill switch fires. The OK reply is already sent.
+func serveScreen(c net.Conn, r *bufio.Reader, from string, allowed func() bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	defer unregisterJob(registerJob(cancel, jobInfo{From: from, Line: "screen sharing", Started: time.Now()}))
@@ -179,7 +179,7 @@ func serveScreen(c net.Conn, r *bufio.Reader, from string) {
 		}
 	}()
 
-	err := streamScreen(ctx, c, clip)
+	err := streamScreen(ctx, c, clip, allowed)
 	if ctx.Err() == nil && err != nil {
 		appendLog("screen sharing with " + from + " ended: " + err.Error())
 		return
@@ -193,7 +193,7 @@ type cursorShape struct {
 	hot image.Point
 }
 
-func streamScreen(ctx context.Context, c net.Conn, clip *clipSync) error {
+func streamScreen(ctx context.Context, c net.Conn, clip *clipSync, allowed func() bool) error {
 	cp, err := newCapturer()
 	if err != nil {
 		return err
@@ -203,7 +203,7 @@ func streamScreen(ctx context.Context, c net.Conn, clip *clipSync) error {
 	var prev *image.RGBA // what the viewer has
 	var lastCursor []byte
 	var lastPoll time.Time
-	for ctx.Err() == nil && remoteAllowed() {
+	for ctx.Err() == nil && allowed() {
 		start := time.Now()
 		img, dirty, changed, err := cp.next(idleWait)
 		if err != nil {
@@ -413,32 +413,23 @@ func sameTile(a, b *image.RGBA, t image.Rectangle) bool {
 // ---- viewer ----
 
 // openScreen connects to p's screen and shows it in a new window with full
-// mouse and keyboard control. A nil p is this machine, over loopback.
+// mouse and keyboard control. A nil p is this machine: the session runs in
+// process over a pipe, so it bypasses the remote-control gate and passphrase.
 func openScreen(p *peer) {
+	var c net.Conn
+	var dec *json.Decoder
 	if p == nil {
-		mu.Lock()
-		p = &peer{beacon: self, Addr: "127.0.0.1"}
-		mu.Unlock()
-	}
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
-	if err != nil {
-		appendLog("screen sharing: " + err.Error())
-		return
-	}
-	if err := json.NewEncoder(c).Encode(header{Type: "control", From: myName(), Op: "screen", Pass: remotePass()}); err != nil {
-		c.Close()
-		appendLog("screen sharing: " + err.Error())
-		return
-	}
-	dec := json.NewDecoder(c)
-	var resp ctrlResp
-	if err := dec.Decode(&resp); err != nil || !resp.OK {
-		c.Close()
-		if err == nil {
-			err = fmt.Errorf("%s", resp.Err)
+		p = &peer{beacon: beacon{Name: myName()}}
+		var host net.Conn
+		c, host = net.Pipe()
+		go serveScreen(host, bufio.NewReader(host), p.Name, func() bool { return true }) // local: no remote-control gate
+		dec = json.NewDecoder(c)
+	} else {
+		var err error
+		if c, dec, err = dialScreen(p); err != nil {
+			appendLog("screen sharing with " + p.Name + ": " + err.Error())
+			return
 		}
-		appendLog("screen sharing with " + p.Name + ": " + err.Error())
-		return
 	}
 	appendLog("screen sharing with " + p.Name + " started")
 
@@ -486,11 +477,33 @@ func openScreen(p *peer) {
 			}
 		}
 	}()
-	err = s.receive(io.MultiReader(dec.Buffered(), c))
+	err := s.receive(io.MultiReader(dec.Buffered(), c))
 	c.Close()
 	close(done)
 	appendLog("screen sharing with " + p.Name + " ended: " + err.Error())
 	fyne.Do(w.Close)
+}
+
+// dialScreen opens a screen session on p through its remote-control gate.
+func dialScreen(p *peer) (net.Conn, *json.Decoder, error) {
+	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := json.NewEncoder(c).Encode(header{Type: "control", From: myName(), Op: "screen", Pass: remotePass()}); err != nil {
+		c.Close()
+		return nil, nil, err
+	}
+	dec := json.NewDecoder(c)
+	var resp ctrlResp
+	if err := dec.Decode(&resp); err != nil || !resp.OK {
+		c.Close()
+		if err == nil {
+			err = fmt.Errorf("%s", resp.Err)
+		}
+		return nil, nil, err
+	}
+	return c, dec, nil
 }
 
 type remoteScreen struct {

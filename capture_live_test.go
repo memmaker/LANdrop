@@ -70,7 +70,7 @@ func TestLiveStream(t *testing.T) {
 	host, view := net.Pipe()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	go func() { streamScreen(ctx, host, newClipSync()); host.Close() }()
+	go func() { streamScreen(ctx, host, newClipSync(), remoteAllowed); host.Close() }()
 	s := &remoteScreen{img: &canvas.Image{}}
 	cc := &countConn{Conn: view}
 	err := s.receive(cc)
