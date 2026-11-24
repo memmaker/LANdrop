@@ -101,11 +101,11 @@ type remoteEvent struct {
 	Button mouseButton `json:"b,omitempty"`
 	DX     float32     `json:"dx,omitempty"` // scroll, in Fyne scroll units
 	DY     float32     `json:"dy,omitempty"`
-	Scan   pcScan      `json:"sc,omitempty"`   // physical key
+	Scan   pcScan      `json:"sc,omitempty"` // physical key
 	// desk: X, Y are fractions of the whole desktop (deskFraction), not of the
 	// shared display. Agent input only, never on the wire.
 	desk bool
-	Text   string      `json:"text,omitempty"` // clipboard text
+	Text string `json:"text,omitempty"` // clipboard text
 }
 
 // clipSync shares the text clipboard during a screen session. Each side polls

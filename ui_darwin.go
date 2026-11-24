@@ -159,6 +159,6 @@ func vkKey(name string, down bool) error {
 
 var errNoBackground = errors.New("background input is Windows only")
 
-func postKey(windowID, string, pcScan, bool) error           { return errNoBackground }
-func postChar(windowID, rune) error                           { return errNoBackground }
-func postMouse(windowID, image.Point, remoteEvent) error      { return errNoBackground }
+func postKey(windowID, string, pcScan, bool) error       { return errNoBackground }
+func postChar(windowID, rune) error                      { return errNoBackground }
+func postMouse(windowID, image.Point, remoteEvent) error { return errNoBackground }

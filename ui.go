@@ -8,9 +8,9 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -473,7 +473,6 @@ func runWait(a waitArgs) (waitResult, error) {
 		}
 	}
 }
-
 
 // ---- focus ----
 
