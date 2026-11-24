@@ -88,7 +88,7 @@ func (s inputStep) args() inputArgs {
 type inputIn struct {
 	localTargetIn
 	inputStep
-	Steps []inputStep `json:"steps,omitempty" jsonschema:"a script: these steps run in order on the machine, each after its delay_ms, instead of the single action; stops at the first failing step"`
+	Steps []inputStep `json:"steps,omitempty" jsonschema:"a script: these steps run in order on the machine, each after its delay_ms, instead of the single action; stops at the first failing step. Any step can be a mouse action, so clicks chain like keys, e.g. [{mouse: click, x, y}, {delay_ms: 300, mouse: click, x, y}, {key: enter}]"`
 }
 
 type clipIn struct {
