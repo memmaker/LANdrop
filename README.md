@@ -30,9 +30,11 @@ never reachable from the network). Point any MCP-capable agent at that URL.
 Tools: `list_peers`, `status` (running transfers and exec jobs of this machine
 or a peer), `log` (a machine's log lines), `hotspot` (switch the LAN to hotspot mode or back), `send_file`
 (resumable send to a peer's Downloads), `exec` (run a shell command), `launch_app`, `screenshot`,
-`send_input` (mouse, text, keys, timed scripts), `windows`, `area_color` and
-`wait_area` (window list, colours of a screen area, wait for an area to change
-or turn a colour), `push` and `pull` (copy a
+`send_input` (mouse, text, virtual-key or scan-code keys, timed scripts with
+screenshots), `focus_window`, `windows`, `area_color`, `read_text` (OCR with word
+positions), `wait_area` (until an area changes, turns a colour or shows/loses a
+text) and `wait_window` (until a window appears, goes or gets focus); GUI tools
+target a window by `{id, pid, app, title}` and capture its own pixels, `push` and `pull` (copy a
 file to or from a peer at an explicit path). Installing software is `exec` with
 `winget`/`brew`, optionally after `push` of an installer.
 
@@ -47,7 +49,7 @@ shows the running op; its **Kill switch** turns remote control off and cancels
 any running command. The main log records every remote request and its sender.
 
 macOS permissions (granted per app signature, so an unsigned rebuild loses
-them): **Screen Recording** for `screenshot`, **Accessibility** for
+them): **Screen Recording** for `screenshot` and `read_text`, **Accessibility** for
 `send_input`. Both are requested the first time they are used, under System
 Settings › Privacy & Security.
 

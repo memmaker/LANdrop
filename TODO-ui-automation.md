@@ -26,5 +26,5 @@ Decisions:
 - [ ] 6  wait_area until=text / text_gone
 - [ ] 7  wait_window until=appears|gone|focused
 - [x] 11 capture inside steps; screenshot burst (count, interval_ms)
-- [ ] MCP descriptions + instructions + landrop skill + README
+- [x] MCP descriptions + instructions + landrop skill + README
 - [ ] deploy Mac + peers, verify each feature on a Windows peer

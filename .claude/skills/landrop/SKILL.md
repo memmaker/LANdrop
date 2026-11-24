@@ -21,8 +21,8 @@ transfers stay on the path they started on.
 ## Tools
 
 `list_peers`, `status` (incl. `build`), `log`, `exec`, `launch_app`,
-`screenshot`, `send_input`, `windows`, `area_color`, `wait_area`,
-`clipboard`, `open_screen`, `push`,
+`screenshot`, `send_input`, `focus_window`, `windows`, `area_color`,
+`read_text`, `wait_area`, `wait_window`, `clipboard`, `open_screen`, `push`,
 `pull`, `send_file`, `hotspot`, `disk_free`, `update_peer`.
 
 Every tool that targets machines takes `peers`, a list of names (one peer =
@@ -30,30 +30,42 @@ a list of one). It runs on all of them in parallel and replies
 `{"results": [{"peer", "result" | "error"}, ...]}` in the given order; one
 unknown name fails the whole call. Typed results (`windows`, `area_color`,
 `wait_area`) come back as `result`; a refused or failed op as `error`. `status`, `log`, `disk_free`, `clipboard`
-and the GUI tools (`screenshot`, `send_input`, `windows`, `area_color`,
-`wait_area`) also accept this machine's own name, and empty `peers` = this machine only.
+and the GUI tools (`screenshot`, `send_input`, `focus_window`, `windows`,
+`area_color`, `read_text`, `wait_area`, `wait_window`) also accept this machine's own name, and empty `peers` = this machine only.
 All builds at once: `status {"peers": ["AirForceOne", "Workhorse", "Zephyr"]}`.
 `pull` to several peers puts each copy in `local/<peer name>`.
 
-- GUI control: `screenshot`, then `send_input` with `mouse` (move, click,
-  double, down/up for drags, scroll) at `x`,`y` = pixel / screenshot size
-  (0..1), plus `text`/`key`. On this machine these run in process, without
-  the remote-control gate.
-- Windows: `windows {title?}` lists id, title, app, frame, `state`, `focused`.
-  Pass `window: <id>` to `screenshot`/`area_color`/`wait_area` to work on that
-  window's frame, plus `rect {x,y,w,h}` for a part of it; `screenshot` takes
-  `zoom` (e.g. 3 for a small rect). `send_input` with `window` takes `x`,`y`
-  in pixels inside the window (as in its screenshot at zoom 1).
+- Window selector: GUI tools take `window: {id?, pid?, app?, title?}` (app
+  like `"GRW.exe"`, case-insensitive, `.exe` optional; title a substring),
+  looked up on every call (front-most shown match), so `{app: ...}` survives
+  game restarts. `windows {window?}` lists id, title, app, pid, frame, `state`,
+  `focused`, `scale` (DPI) and `elevated`.
+- Capture: `screenshot {window, rect?, zoom?, count?, interval_ms?}` takes the
+  window's own pixels (WGC/PrintWindow on Windows, ScreenCaptureKit on macOS
+  14+), even when covered; `from_screen: true` copies the screen instead.
+  Minimized windows cannot be captured: `focus_window` first. `rect` is in
+  pixels from the window's top-left; `count` up to 20 gives a burst.
+- Focus: `focus_window {window, minimize_others?}` → `focused`, `method`,
+  `refused` (Windows blocks focus stealing). Games take input only focused.
+- Input: `send_input` with `mouse` (move, click, double, down/up, scroll) at
+  `x`,`y` = 0..1 of `display`, or with `window` pixels inside it; `key`
+  (`key_mode: scan` = hardware scan codes, needed by games; `key_action`
+  press/down/up, `hold_ms`, `key_gap_ms`), `text`. `background: true` posts
+  to `window` without focusing it (Windows only; many games ignore it).
+  Input into an `elevated` window needs `status.elevated` true.
 - Scripts: `send_input {steps: [...]}` runs the steps in order on the machine
   itself (timing independent of the network), each after its `delay_ms`
   (0..60000; a step with only `delay_ms` just waits). Any step may be a key,
-  text or mouse action, so clicks chain like keys:
-  `[{mouse: click, window: 123, x: 40, y: 20}, {delay_ms: 300, mouse: click, window: 123, x: 90, y: 20}, {key: enter}]`.
-  Stops at the first failing step. Delays are minimums (macOS key/text steps
-  take ~50 ms each). The kill switch ends a running script.
+  text or mouse action, so clicks chain like keys, and `capture: true` takes a
+  screenshot there (returned in order):
+  `[{mouse: click, window: {app: "GRW.exe"}, x: 40, y: 20}, {delay_ms: 500, capture: true, window: {app: "GRW.exe"}}]`.
+  Stops at the first failing step. The kill switch ends a running script.
+- Text: `read_text {window, rect?, zoom?}` (OCR) → `text` and `lines` with
+  `words`, each `x,y,w,h` relative to the window: click a word at x+w/2, y+h/2.
 - Colours: `area_color` gives the dominant/top colours as `#rrggbb` + share.
-  `wait_area {until: change}` or `{until: color, color: "#00ff00", share: 0.6}`
-  blocks until the area changes / turns mostly that colour (`met`), or `timeout`.
+- Waits: `wait_area {until: change | color (color, share) | text | text_gone (text)}`
+  and `wait_window {window, until: appears | gone | focused}` block on the
+  machine until met (`met`) or `timeout` (≤ 540 s).
 - `clipboard {peers, text?}` reads, or sets then reads, the text clipboard.
 - `open_screen {peers}` opens a viewer window here, for the human; empty peers or this machine's name shows its own screen (in process, no remote-control gate).
 - `push`/`pull` are delta copies patched in place; `sent` in the
