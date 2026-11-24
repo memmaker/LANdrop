@@ -27,4 +27,9 @@ Decisions:
 - [ ] 7  wait_window until=appears|gone|focused
 - [x] 11 capture inside steps; screenshot burst (count, interval_ms)
 - [x] MCP descriptions + instructions + landrop skill + README
-- [ ] deploy Mac + peers, verify each feature on a Windows peer
+- [x] deploy Mac + peers (build ccd OCR fix); verified on Workhorse: own-pixel
+      capture of covered GRW, read_text, wait_area text, wait_window focused, status.elevated
+- [ ] verify focus_window, key_mode scan/hold, background input, minimize_others
+      (each disturbs a peer's session: ask first)
+- [ ] LANdrop's own (covered, Fyne GL) window captured white with black right/bottom
+      bars: check whether WGC or PrintWindow ran and the frame offset
