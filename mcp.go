@@ -291,9 +291,20 @@ func startMCP() {
 	}
 }
 
+// mcpInstructions is what every MCP client is told about the server as a whole.
+const mcpInstructions = `LANdrop drives the LANdrop machines on this LAN. This machine is the gateway; list_peers lists the others (not this one).
+
+Targets: every tool that acts on machines takes peers, a list of peer names (or ids, which change on every restart) from list_peers; there is no "all" option. Tools that can also act on this machine (status, log, disk_free, clipboard, screenshot, send_input, windows, area_color, wait_area, open_screen) accept its own name, and an empty peers list means this machine only. The tool runs on all named machines in parallel and replies {"results": [{"peer", "result" | "error"}]} in the given order; one unknown name fails the whole call.
+
+Access: a peer obeys only with Allow Remote Control on and the same passphrase as this machine. On this machine the tools run in process, without that gate.
+
+GUI automation: windows finds a window (id, frame, state, focus). screenshot, area_color and wait_area work on a display, a window (window: id) or a rect inside either. Coordinates are screen pixels (macOS points) from the top-left of the primary display, the same units as a zoom-1 screenshot. send_input takes x, y as 0..1 fractions of the primary display, or with window as pixels inside it; steps runs a timed script of mouse, key and text actions on the machine. wait_area blocks until an area changes or turns a colour, so an agent can wait for the UI. macOS machines need Screen Recording (screenshots, window titles) and Accessibility (input).
+
+Files: push and pull copy files or folders by delta and run detached (poll status for sync_jobs); send_file drops a file into a peer's Downloads. update_peer upgrades a peer's LANdrop in place.`
+
 // newMCPServer builds the MCP server with every tool registered.
 func newMCPServer() *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "landrop", Version: "0.1.0"}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "landrop", Version: buildID()}, &mcp.ServerOptions{Instructions: mcpInstructions})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "list_peers",
 		Description: "List LANdrop machines currently online on the LAN, with the address and medium (wired or wireless) used to reach each. A cable path, when up, is preferred over Wi-Fi automatically; transfers already running stay on the path they started on."},
@@ -382,7 +393,7 @@ func newMCPServer() *mcp.Server {
 		})
 
 	addPeersTool(s, &mcp.Tool{Name: "launch_app",
-		Description: "Open a desktop application on a peer."},
+		Description: "Open a desktop application on a peer. The peer must have remote control enabled and the matching passphrase."},
 		func(in launchIn, p *peer) (ctrlResp, error) {
 			return callControl(p, "launch", launchArgs{App: in.App, Args: in.Args})
 		})
@@ -410,7 +421,7 @@ func newMCPServer() *mcp.Server {
 		})
 
 	addPeersTool(s, &mcp.Tool{Name: "send_input",
-		Description: "Control a machine's mouse and keyboard: a mouse action at a position (move, click, double-click, button down/up for drags, scroll), then text to type and/or a key/chord. Positions are fractions 0..1 of the primary display (a screenshot pixel (px, py) is x = px/width, y = py/height), or with window, pixels inside that window. steps runs a whole script with delays on the machine itself, so the timing does not depend on the network; delays are minimums (on macOS each text/key step takes some 50 ms itself). On macOS the machine needs the Accessibility permission; on Windows LANdrop may need to run elevated."},
+		Description: "Control a machine's mouse and keyboard: a mouse action at a position (move, click, double-click, button down/up for drags, scroll), then text to type and/or a key/chord. Positions are fractions 0..1 of the primary display (a screenshot pixel (px, py) of the whole display is x = px/width, y = py/height), or with window, pixels inside that window (as in its screenshot at zoom 1); either way the point must lie on the primary display. steps runs a whole script with delays on the machine itself, so the timing does not depend on the network; delays are minimums (on macOS each text/key step takes some 50 ms itself). On macOS the machine needs the Accessibility permission; on Windows LANdrop may need to run elevated."},
 		func(in inputIn, p *peer) (ctrlResp, error) {
 			a := in.inputStep.args()
 			for _, s := range in.Steps {
@@ -473,7 +484,7 @@ func newMCPServer() *mcp.Server {
 		})
 
 	addPeersTool(s, &mcp.Tool{Name: "update_peer",
-		Description: "Replace a peer's LANdrop with the given binary and restart it in place (landrop.exe for a Windows peer, the landrop executable from LANdrop.app/Contents/MacOS for a Mac). The peer reappears in list_peers with a new id after a few seconds. Needs remote control and the passphrase on the peer."},
+		Description: "Replace a peer's LANdrop with the given binary and restart it in place (landrop.exe for a Windows peer, the landrop executable from LANdrop.app/Contents/MacOS for a Mac). The peer reappears in list_peers with a new id after a few seconds; until then the old instance may still answer, so check status build once the id has changed. Needs remote control and the passphrase on the peer."},
 		func(in updateIn, p *peer) (ctrlResp, error) {
 			return sendUpdate(p, in.Local)
 		})
