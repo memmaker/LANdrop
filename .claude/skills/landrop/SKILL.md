@@ -28,7 +28,8 @@ transfers stay on the path they started on.
 Every tool that targets machines takes `peers`, a list of names (one peer =
 a list of one). It runs on all of them in parallel and replies
 `{"results": [{"peer", "result" | "error"}, ...]}` in the given order; one
-unknown name fails the whole call. `status`, `log`, `disk_free`, `clipboard`
+unknown name fails the whole call. Typed results (`windows`, `area_color`,
+`wait_area`) come back as `result`; a refused or failed op as `error`. `status`, `log`, `disk_free`, `clipboard`
 and the GUI tools (`screenshot`, `send_input`, `windows`, `area_color`,
 `wait_area`) also accept this machine's own name, and empty `peers` = this machine only.
 All builds at once: `status {"peers": ["AirForceOne", "Workhorse", "Zephyr"]}`.
@@ -43,8 +44,13 @@ All builds at once: `status {"peers": ["AirForceOne", "Workhorse", "Zephyr"]}`.
   window's frame, plus `rect {x,y,w,h}` for a part of it; `screenshot` takes
   `zoom` (e.g. 3 for a small rect). `send_input` with `window` takes `x`,`y`
   in pixels inside the window (as in its screenshot at zoom 1).
-- Scripts: `send_input {steps: [{key, delay_ms}, {text}, {mouse, x, y}, ...]}`
-  runs on the machine with its own timing.
+- Scripts: `send_input {steps: [...]}` runs the steps in order on the machine
+  itself (timing independent of the network), each after its `delay_ms`
+  (0..60000; a step with only `delay_ms` just waits). Any step may be a key,
+  text or mouse action, so clicks chain like keys:
+  `[{mouse: click, window: 123, x: 40, y: 20}, {delay_ms: 300, mouse: click, window: 123, x: 90, y: 20}, {key: enter}]`.
+  Stops at the first failing step. Delays are minimums (macOS key/text steps
+  take ~50 ms each). The kill switch ends a running script.
 - Colours: `area_color` gives the dominant/top colours as `#rrggbb` + share.
   `wait_area {until: change}` or `{until: color, color: "#00ff00", share: 0.6}`
   blocks until the area changes / turns mostly that colour (`met`), or `timeout`.
@@ -96,7 +102,8 @@ unsigned binary loses Screen Recording/Accessibility on macOS.
 **A peer** (Windows or Mac): `update_peer {"peers": ["<name>"], "local": "<path
 to binary for the peer's OS>"}`. The peer verifies the binary, swaps it (old
 kept as `<exe>.old` until the new one starts), restarts and reappears under a
-new id within ~5 s. Then check `status` → `build`. Equivalent without MCP:
+new id within ~5 s; the old instance may still answer `status` for 10-20 s,
+so wait until `list_peers` shows a new id, then check `status` → `build`. Equivalent without MCP:
 send a file named `landrop.exe` / `landrop` to the peer (passphrase gated).
 
 **A peer too old for `update_peer`**: `push` the new exe next to the old
