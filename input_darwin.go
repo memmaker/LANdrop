@@ -49,7 +49,7 @@ import (
 	"time"
 )
 
-func sendInput(a inputArgs) error {
+func sendInput(a inputStep) error {
 	if a.Text == "" && a.Key == "" {
 		return fmt.Errorf("nothing to send")
 	}

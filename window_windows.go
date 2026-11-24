@@ -30,6 +30,7 @@ type winRect struct{ Left, Top, Right, Bottom int32 }
 func listWindows() ([]windowInfo, error) {
 	fg := windows.GetForegroundWindow()
 	var out []windowInfo
+	elevated := map[uint32]*bool{}
 	cb := syscall.NewCallback(func(h windows.HWND, _ uintptr) uintptr {
 		if !windows.IsWindowVisible(h) {
 			return 1
@@ -60,7 +61,13 @@ func listWindows() ([]windowInfo, error) {
 		}
 		var pid uint32
 		windows.GetWindowThreadProcessId(h, &pid)
-		w.PID, w.App = int(pid), processName(pid)
+		w.PID, w.App, w.Scale = int(pid), processName(pid), windowScale(h)
+		e, ok := elevated[pid]
+		if !ok {
+			e = processElevated(pid)
+			elevated[pid] = e
+		}
+		w.Elevated = e
 		out = append(out, w)
 		return 1
 	})

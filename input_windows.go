@@ -63,7 +63,7 @@ var winMods = map[string]uint16{
 	"shift": 0x10, "cmd": 0x5B, "command": 0x5B, "win": 0x5B,
 }
 
-func sendInput(a inputArgs) error {
+func sendInput(a inputStep) error {
 	if a.Text == "" && a.Key == "" {
 		return fmt.Errorf("nothing to send")
 	}
@@ -151,9 +151,13 @@ type injector struct{}
 // ponytail: absolute coords cover the primary monitor, which is what shareDisplay captures.
 func (injector) inject(e remoteEvent) error {
 	x, y := int32(e.X*absoluteCoordRange), int32(e.Y*absoluteCoordRange)
+	abs := uint32(mouseMove | mouseAbsolute)
+	if e.desk {
+		abs |= mouseVirtualDesk
+	}
 	switch e.Kind {
 	case evMove:
-		return sendAll([]input{mouseIn(x, y, 0, mouseMove|mouseAbsolute)})
+		return sendAll([]input{mouseIn(x, y, 0, abs)})
 	case evDown, evUp:
 		f, ok := winButtonFlags[e.Button]
 		if !ok {
@@ -163,7 +167,7 @@ func (injector) inject(e remoteEvent) error {
 		if e.Kind == evUp {
 			bf = f[1]
 		}
-		return sendAll([]input{mouseIn(x, y, 0, mouseMove|mouseAbsolute|bf)})
+		return sendAll([]input{mouseIn(x, y, 0, abs|bf)})
 	case evScroll:
 		var ev []input
 		if e.DY != 0 {

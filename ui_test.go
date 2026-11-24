@@ -45,13 +45,13 @@ func TestAreaColors(t *testing.T) {
 }
 
 func TestInputScriptChecks(t *testing.T) {
-	if err := runInput(inputArgs{Steps: []inputArgs{{DelayMs: -1}}}); err == nil {
+	if _, err := runInput(inputScript{Steps: []inputStep{{DelayMs: -1}}}); err == nil {
 		t.Fatal("negative delay accepted")
 	}
-	if err := runInput(inputArgs{Steps: []inputArgs{{Steps: []inputArgs{{}}}}}); err == nil {
-		t.Fatal("nested steps accepted")
+	if _, err := runInput(inputScript{Steps: []inputStep{{Mouse: "wiggle"}}}); err == nil {
+		t.Fatal("bad mouse accepted")
 	}
-	if err := runInput(inputArgs{Steps: []inputArgs{{DelayMs: 1}}}); err != nil {
+	if _, err := runInput(inputScript{Steps: []inputStep{{DelayMs: 1}}}); err != nil {
 		t.Fatal(err) // a pure delay sends nothing
 	}
 }
@@ -73,20 +73,21 @@ func TestLiveUI(t *testing.T) {
 		}
 	}
 	t.Logf("window %+v (of %d)", w, len(ws))
-	png, err := captureArea(screenshotArgs{areaArgs: areaArgs{Window: w.ID, Rect: &pxRect{X: 0, Y: 0, W: 40, H: 20}}, Zoom: 2})
+	sel := &windowSel{ID: w.ID}
+	pngs, err := captureShots(screenshotArgs{areaArgs: areaArgs{Window: sel, Rect: &pxRect{X: 0, Y: 0, W: 40, H: 20}}, Zoom: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(png))
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(pngs[0]))
 	if err != nil || cfg.Width != 80 || cfg.Height != 40 {
 		t.Fatalf("zoomed sub-area: %v %+v", err, cfg)
 	}
-	img, err := areaArgs{Window: w.ID}.capture()
+	img, _, err := areaArgs{Window: sel}.capture()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("colours %+v", colorsOf(img))
-	r, err := runWait(waitArgs{areaArgs: areaArgs{Window: w.ID}, Until: waitChange, Share: 1, Timeout: 1})
+	r, err := runWait(waitArgs{areaArgs: areaArgs{Window: sel}, Until: waitChange, Share: 1, Timeout: 1})
 	if err != nil || r.Met {
 		t.Fatalf("wait should time out: %v %+v", err, r)
 	}

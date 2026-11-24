@@ -102,6 +102,9 @@ type remoteEvent struct {
 	DX     float32     `json:"dx,omitempty"` // scroll, in Fyne scroll units
 	DY     float32     `json:"dy,omitempty"`
 	Scan   pcScan      `json:"sc,omitempty"`   // physical key
+	// desk: X, Y are fractions of the whole desktop (deskFraction), not of the
+	// shared display. Agent input only, never on the wire.
+	desk bool
 	Text   string      `json:"text,omitempty"` // clipboard text
 }
 

@@ -4,7 +4,7 @@ package main
 
 import "fmt"
 
-func sendInput(inputArgs) error {
+func sendInput(inputStep) error {
 	return fmt.Errorf("remote input is not supported on this platform")
 }
 

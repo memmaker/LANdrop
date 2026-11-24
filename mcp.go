@@ -48,8 +48,7 @@ type launchIn struct {
 
 type screenshotIn struct {
 	localTargetIn
-	areaArgs
-	Zoom float64 `json:"zoom,omitempty" jsonschema:"scale the returned image, e.g. 2 to enlarge a small rect, 0.5 to shrink; up to 8; default 1. Coordinates stay in unscaled pixels"`
+	screenshotArgs
 }
 
 type windowsIn struct {
@@ -67,28 +66,14 @@ type waitIn struct {
 	waitArgs
 }
 
-// inputStep is one mouse and/or keyboard action of send_input.
-type inputStep struct {
-	Text    string      `json:"text,omitempty" jsonschema:"literal text to type"`
-	Key     string      `json:"key,omitempty" jsonschema:"one key or chord, e.g. enter, tab, cmd+c, ctrl+shift+t"`
-	Mouse   mouseAction `json:"mouse,omitempty" jsonschema:"mouse action, done before text/key: move, click, double, down, up (down, move..., up = drag), scroll"`
-	X       float64     `json:"x,omitempty" jsonschema:"pointer x: 0..1 across the primary display (screenshot width fraction), or with window, pixels from the window's left edge (as in a screenshot of that window)"`
-	Y       float64     `json:"y,omitempty" jsonschema:"pointer y: 0..1 down the primary display, or with window, pixels from the window's top edge"`
-	Window  windowID    `json:"window,omitempty" jsonschema:"window id from the windows tool; makes x and y pixels inside it. The window must be on the primary display"`
-	Button  string      `json:"button,omitempty" jsonschema:"left (default), right or middle"`
-	DX      float32     `json:"dx,omitempty" jsonschema:"horizontal scroll for mouse=scroll, about 10 per wheel notch"`
-	DY      float32     `json:"dy,omitempty" jsonschema:"vertical scroll for mouse=scroll, about 10 per wheel notch; positive scrolls up"`
-	DelayMs int         `json:"delay_ms,omitempty" jsonschema:"in steps: milliseconds to wait before this step, up to 60000; a step with only a delay just waits"`
-}
-
-func (s inputStep) args() inputArgs {
-	return inputArgs{Text: s.Text, Key: s.Key, Mouse: s.Mouse, X: s.X, Y: s.Y, Window: s.Window, Button: s.Button, DX: s.DX, DY: s.DY, DelayMs: s.DelayMs}
-}
-
 type inputIn struct {
 	localTargetIn
-	inputStep
-	Steps []inputStep `json:"steps,omitempty" jsonschema:"a script: these steps run in order on the machine, each after its delay_ms, instead of the single action; stops at the first failing step. Any step can be a mouse action, so clicks chain like keys, e.g. [{mouse: click, x, y}, {delay_ms: 300, mouse: click, x, y}, {key: enter}]"`
+	inputScript
+}
+
+type focusIn struct {
+	localTargetIn
+	focusArgs
 }
 
 type clipIn struct {
@@ -251,6 +236,30 @@ func addPeersTool[In targeted, T any](s *mcp.Server, t *mcp.Tool, f func(In, *pe
 
 func (localTargetIn) localOK() {}
 
+// addImagesTool registers a tool whose machines each return PNG images: one
+// text item naming the machine (or carrying its error) precedes its images.
+func addImagesTool[In targeted](s *mcp.Server, t *mcp.Tool, f func(In, *peer) ([][]byte, error)) {
+	t.Description += " One text item naming the machine precedes its images (or carries its error)."
+	mcp.AddTool(s, t, func(_ context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, struct{}, error) {
+		targets, err := resolveTargets(in.targetList())
+		if err != nil {
+			return nil, struct{}{}, err
+		}
+		res := &mcp.CallToolResult{}
+		for _, r := range fanOut(targets, func(p *peer) ([][]byte, error) { return f(in, p) }).Results {
+			if r.Error != "" {
+				res.Content = append(res.Content, &mcp.TextContent{Text: r.Peer + ": " + r.Error})
+				continue
+			}
+			res.Content = append(res.Content, &mcp.TextContent{Text: r.Peer + ": ok"})
+			for _, png := range *r.Result {
+				res.Content = append(res.Content, &mcp.ImageContent{Data: png, MIMEType: "image/png"})
+			}
+		}
+		return res, struct{}{}, nil
+	})
+}
+
 // okControl is callControl with a refused request (ok=false) turned into an error.
 func okControl(p *peer, cmd string, args any) (ctrlResp, error) {
 	r, err := callControl(p, cmd, args)
@@ -398,36 +407,28 @@ func newMCPServer() *mcp.Server {
 			return callControl(p, "launch", launchArgs{App: in.App, Args: in.Args})
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "screenshot",
-		Description: "Capture a machine's screen, or one window, or a rectangle inside either, and return it as a PNG image, optionally zoomed. Image pixels are screen pixels (macOS points) at zoom 1, the same units the windows tool and window-relative send_input use. On macOS the machine needs the Screen Recording permission." + " One text item naming the peer precedes each image (or carries its error)."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in screenshotIn) (*mcp.CallToolResult, struct{}, error) {
-			targets, err := resolveTargets(in.targetList())
-			if err != nil {
-				return nil, struct{}{}, err
-			}
-			shots := fanOut(targets, func(p *peer) ([]byte, error) {
-				r, err := okControl(p, "screenshot", screenshotArgs{areaArgs: in.areaArgs, Zoom: in.Zoom})
-				return r.Img, err
-			})
-			res := &mcp.CallToolResult{}
-			for _, sh := range shots.Results {
-				if sh.Error != "" {
-					res.Content = append(res.Content, &mcp.TextContent{Text: sh.Peer + ": " + sh.Error})
-					continue
-				}
-				res.Content = append(res.Content, &mcp.TextContent{Text: sh.Peer}, &mcp.ImageContent{Data: *sh.Result, MIMEType: "image/png"})
-			}
-			return res, struct{}{}, nil
+	addImagesTool(s, &mcp.Tool{Name: "screenshot",
+		Description: "Capture a machine's display, or one window, or a rectangle inside either, as PNG images, optionally zoomed, one or a burst (count, interval_ms). A window is captured from its own pixels, so windows covering it do not show, and DirectX/borderless games work (not exclusive fullscreen); from_screen copies its frame from the screen instead. Image pixels are screen pixels (macOS points) at zoom 1, the units of the windows tool and of window-relative send_input. On macOS the machine needs the Screen Recording permission (window capture: macOS 14+)."},
+		func(in screenshotIn, p *peer) ([][]byte, error) {
+			r, err := okControl(p, "screenshot", in.screenshotArgs)
+			return r.Imgs, err
 		})
 
-	addPeersTool(s, &mcp.Tool{Name: "send_input",
-		Description: "Control a machine's mouse and keyboard: a mouse action at a position (move, click, double-click, button down/up for drags, scroll), then text to type and/or a key/chord. Positions are fractions 0..1 of the primary display (a screenshot pixel (px, py) of the whole display is x = px/width, y = py/height), or with window, pixels inside that window (as in its screenshot at zoom 1); either way the point must lie on the primary display. steps runs a whole script with delays on the machine itself, so the timing does not depend on the network; delays are minimums (on macOS each text/key step takes some 50 ms itself). On macOS the machine needs the Accessibility permission; on Windows LANdrop may need to run elevated."},
-		func(in inputIn, p *peer) (ctrlResp, error) {
-			a := in.inputStep.args()
-			for _, s := range in.Steps {
-				a.Steps = append(a.Steps, s.args())
+	addImagesTool(s, &mcp.Tool{Name: "send_input",
+		Description: "Control a machine's mouse and keyboard: a mouse action at a position (move, click, double-click, button down/up for drags, scroll), then text and/or a key/chord. Positions are fractions 0..1 of a display, or with window, pixels inside that window (as in its screenshot at zoom 1), on any display. Keys go as virtual keys or, with key_mode scan, as hardware scan codes, which games need; key_action down/up and hold_ms hold keys, key_gap_ms spaces key events out. steps runs a whole script on the machine itself, so the timing does not depend on the network: any step can be a key, text, a mouse action or a pause, and a step with capture takes a screenshot, so one call can click, wait and look; the screenshots come back in order. Input goes to the focused window (focus it first with focus_window: games take input only when focused); background posts it to window instead, without focusing it (Windows; many games ignore it). Input into a window of an elevated process fails unless LANdrop is elevated too (see the window's elevated). On macOS the machine needs the Accessibility permission."},
+		func(in inputIn, p *peer) ([][]byte, error) {
+			r, err := okControl(p, "input", in.inputScript)
+			return r.Imgs, err
+		})
+
+	addPeersTool(s, &mcp.Tool{Name: "focus_window",
+		Description: "Restore, raise and focus a window, by id, pid, app or title (looked up now). Returns focused, the method that worked, and refused with the reason when the OS would not hand over focus (Windows blocks focus stealing); with minimize_others it then minimizes every other app's windows and tries again. Games take input only while focused."},
+		func(in focusIn, p *peer) (focusResult, error) {
+			r, err := okControl(p, "focus_window", in.focusArgs)
+			if r.Focus == nil {
+				return focusResult{}, err
 			}
-			return okControl(p, "input", a)
+			return *r.Focus, err
 		})
 
 	addPeersTool(s, &mcp.Tool{Name: "windows",

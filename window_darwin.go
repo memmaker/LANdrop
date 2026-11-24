@@ -23,6 +23,17 @@ static void ldStr(CFDictionaryRef d, CFStringRef k, char *out, int n) {
 	if (s) CFStringGetCString(s, out, n, kCFStringEncodingUTF8);
 }
 
+// ldScale is the backing scale of the display showing most of r.
+static double ldScale(CGRect r) {
+	CGDirectDisplayID d;
+	uint32_t n = 0;
+	if (CGGetDisplaysWithRect(r, 1, &d, &n) != kCGErrorSuccess || n == 0) d = CGMainDisplayID();
+	CGDisplayModeRef m = CGDisplayCopyDisplayMode(d);
+	double pts = CGDisplayBounds(d).size.width, s = m && pts > 0 ? CGDisplayModeGetPixelWidth(m) / pts : 1;
+	if (m) CGDisplayModeRelease(m);
+	return s;
+}
+
 static int32_t ldFrontPID(void) {
 	@autoreleasepool { return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier; }
 }
@@ -80,6 +91,7 @@ func listWindows() ([]windowInfo, error) {
 			App:   C.GoString((*C.char)(unsafe.Pointer(&w.app[0]))),
 			X:     int(w.x), Y: int(w.y), W: int(w.w), H: int(w.h),
 			State: winOffscreen,
+			Scale: float64(C.ldScale(C.CGRectMake(w.x, w.y, w.w, w.h))),
 		}
 		if w.onscreen != 0 {
 			wi.State = winVisible

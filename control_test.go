@@ -174,18 +174,6 @@ func TestControlExec(t *testing.T) {
 	}
 }
 
-func TestMouseInputRejects(t *testing.T) {
-	for _, a := range []inputArgs{
-		{Mouse: "wiggle"},
-		{Mouse: "click", Button: "fourth"},
-		{Mouse: "click", X: 1.5},
-	} {
-		if err := mouseInput(a); err == nil {
-			t.Errorf("%+v accepted", a)
-		}
-	}
-}
-
 func TestExecArgvVerbatim(t *testing.T) {
 	const arg = `imagename eq "GRW.exe" | findstr x`
 	r := runExec(execArgs{Argv: []string{"printf", "%s", arg}}, "tester")

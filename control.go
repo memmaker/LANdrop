@@ -59,22 +59,6 @@ type launchArgs struct {
 	Args []string `json:"args,omitempty"`
 }
 
-type inputArgs struct {
-	Text string `json:"text,omitempty"` // literal text to type
-	Key  string `json:"key,omitempty"`  // one key or chord, e.g. "enter", "cmd+c"
-	// Mouse, done before Text/Key: at X, Y (0..1 across the primary display).
-	Mouse  mouseAction `json:"mouse,omitempty"`
-	X      float64     `json:"x,omitempty"`
-	Y      float64     `json:"y,omitempty"`
-	Button string      `json:"button,omitempty"` // left (default), right, middle
-	DX     float32     `json:"dx,omitempty"`     // scroll amount, in screen-sharing scroll units
-	DY     float32     `json:"dy,omitempty"`
-	// Window: X, Y are pixels inside this window instead of display fractions.
-	Window  windowID    `json:"window,omitempty"`
-	DelayMs int         `json:"delay_ms,omitempty"` // as a step: wait this long first
-	Steps   []inputArgs `json:"steps,omitempty"`    // a script: run these in order instead
-}
-
 type mouseAction string
 
 // mouseSteps is the screen-sharing event sequence each mouse action performs.
@@ -88,42 +72,6 @@ var mouseSteps = map[mouseAction][]evKind{
 }
 
 var buttonNames = map[string]mouseButton{"": btnLeft, "left": btnLeft, "right": btnRight, "middle": btnMiddle}
-
-// agentInput injects the agent's mouse actions. One injector for all
-// requests, so a "down" in one call and a "move" in the next make a drag.
-var agentInput struct {
-	sync.Mutex
-	injector
-}
-
-func mouseInput(a inputArgs) error {
-	steps, ok := mouseSteps[a.Mouse]
-	if !ok {
-		return fmt.Errorf("unknown mouse action %q", a.Mouse)
-	}
-	b, ok := buttonNames[a.Button]
-	if !ok {
-		return fmt.Errorf("unknown mouse button %q", a.Button)
-	}
-	if a.X < 0 || a.X > 1 || a.Y < 0 || a.Y > 1 {
-		return fmt.Errorf("x and y must be within 0..1")
-	}
-	if err := inputPermission(); err != nil {
-		return err
-	}
-	agentInput.Lock()
-	defer agentInput.Unlock()
-	for _, k := range steps {
-		e := remoteEvent{Kind: k, X: a.X, Y: a.Y, Button: b}
-		if k == evScroll {
-			e.DX, e.DY = a.DX, a.DY
-		}
-		if err := agentInput.inject(e); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 type clipArgs struct {
 	Text *string `json:"text,omitempty"` // set the clipboard to this first
@@ -141,8 +89,10 @@ func clipboard(a clipArgs) (string, error) {
 }
 
 type screenshotArgs struct {
-	areaArgs         // display (0 = primary) or window, optional rect inside it
-	Zoom     float64 `json:"zoom,omitempty"` // scale of the returned image; 0 = 1
+	areaArgs
+	Zoom       float64 `json:"zoom,omitempty" jsonschema:"scale the returned image, e.g. 2 to enlarge a small rect, 0.5 to shrink; up to 8; default 1. Coordinates stay in unscaled pixels"`
+	Count      int     `json:"count,omitempty" jsonschema:"a burst: this many screenshots, up to 20; default 1"`
+	IntervalMs int     `json:"interval_ms,omitempty" jsonschema:"for count > 1: milliseconds between screenshots, up to 10000"`
 }
 
 type logArgs struct {
@@ -185,13 +135,14 @@ type ctrlResp struct {
 	Exists  bool         `json:"exists,omitempty"`
 	IsDir   bool         `json:"is_dir,omitempty"`
 	Entries []scanEntry  `json:"entries,omitempty"`
-	Img     []byte       `json:"img,omitempty"`     // PNG, for screenshot (JSON-encoded as base64)
+	Imgs    [][]byte     `json:"imgs,omitempty"`    // PNGs, for screenshot and capture steps (JSON-encoded as base64)
 	Stat    *status      `json:"stat,omitempty"`    // for status
 	Log     []string     `json:"log,omitempty"`     // for log
 	Free    uint64       `json:"free,omitempty"`    // for a disk request
 	Windows []windowInfo `json:"windows,omitempty"` // for windows
 	Colors  *areaColor   `json:"colors,omitempty"`  // for area_color
 	Wait    *waitResult  `json:"wait,omitempty"`    // for wait_area
+	Focus   *focusResult `json:"focus,omitempty"`   // for focus_window
 }
 
 // handleDisk answers a "disk" request: the bytes left where received files
@@ -348,18 +299,27 @@ func runOp(op string, data json.RawMessage, from string) (resp ctrlResp, ok bool
 	case "screenshot":
 		var a screenshotArgs
 		json.Unmarshal(data, &a)
-		png, err := captureArea(a)
+		shots, err := captureShots(a)
 		if err != nil {
 			return ctrlResp{Err: err.Error()}, true
 		}
-		return ctrlResp{OK: true, Img: png}, true
+		return ctrlResp{OK: true, Imgs: shots}, true
 	case "input":
-		var a inputArgs
+		var a inputScript
 		json.Unmarshal(data, &a)
-		if err := runInput(a); err != nil {
+		shots, err := runInput(a)
+		if err != nil {
+			return ctrlResp{Err: err.Error(), Imgs: shots}, true
+		}
+		return ctrlResp{OK: true, Imgs: shots}, true
+	case "focus_window":
+		var a focusArgs
+		json.Unmarshal(data, &a)
+		r, err := runFocus(a)
+		if err != nil {
 			return ctrlResp{Err: err.Error()}, true
 		}
-		return ctrlResp{OK: true}, true
+		return ctrlResp{OK: true, Focus: &r}, true
 	case "windows":
 		var a windowsArgs
 		json.Unmarshal(data, &a)
@@ -371,7 +331,7 @@ func runOp(op string, data json.RawMessage, from string) (resp ctrlResp, ok bool
 	case "area_color":
 		var a areaArgs
 		json.Unmarshal(data, &a)
-		img, err := a.capture()
+		img, _, err := a.capture()
 		if err != nil {
 			return ctrlResp{Err: err.Error()}, true
 		}

@@ -50,6 +50,7 @@ type status struct {
 	Name          string         `json:"name"`
 	Build         string         `json:"build"` // git commit and time of this binary, see buildID
 	RemoteControl bool           `json:"remote_control"`
+	Elevated      bool           `json:"elevated"` // admin token (Windows) / root (macOS): needed for input into elevated windows
 	WifiMode      wifiMode       `json:"wifi_mode"`
 	Transfers     []transferInfo `json:"transfers"`
 	ExecJobs      []jobInfo      `json:"exec_jobs"`
@@ -79,7 +80,7 @@ func setWaiting(f *os.File, info *transferInfo) {
 }
 
 func snapshot() status {
-	s := status{Name: myName(), Build: buildID(), RemoteControl: remoteAllowed(), WifiMode: currentMode(), Transfers: []transferInfo{}, ExecJobs: []jobInfo{}, SyncJobs: syncJobList()}
+	s := status{Name: myName(), Build: buildID(), Elevated: selfElevated(), RemoteControl: remoteAllowed(), WifiMode: currentMode(), Transfers: []transferInfo{}, ExecJobs: []jobInfo{}, SyncJobs: syncJobList()}
 	xferMu.Lock()
 	for p := range xfers {
 		s.Transfers = append(s.Transfers, transferInfo{Name: p.name, Dir: p.dir, State: xferRunning, Peer: p.peer, Done: p.n.Load(), Size: p.of, Started: p.start})

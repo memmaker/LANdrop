@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"cmp"
 	"context"
 	"fmt"
@@ -46,24 +47,74 @@ type windowInfo struct {
 	H       int         `json:"h"`
 	State   windowState `json:"state"`
 	Focused bool        `json:"focused"`
+	// Scale is the display scale the window renders at (1 = 96 DPI on Windows,
+	// 2 = Retina); its pixels per screen unit when screen units are points.
+	Scale float64 `json:"scale"`
+	// Elevated: the owning process runs as administrator (Windows); input from
+	// a non-elevated LANdrop into it is dropped silently. null = unknown.
+	Elevated *bool `json:"elevated,omitempty"`
 }
 
 func (w windowInfo) bounds() image.Rectangle { return image.Rect(w.X, w.Y, w.X+w.W, w.Y+w.H) }
 
-func findWindow(id windowID) (windowInfo, error) {
+func (w windowInfo) shown() bool { return w.State != winMinimized && w.State != winOffscreen }
+
+// windowSel picks a window by what is known about it; every field given must
+// match. It is resolved again on every call, so it survives a game recreating
+// its window (pid/app/title stay, the id changes).
+type windowSel struct {
+	ID    windowID `json:"id,omitempty" jsonschema:"window id from the windows tool (changes when the app recreates its window)"`
+	PID   int      `json:"pid,omitempty" jsonschema:"owning process id"`
+	App   string   `json:"app,omitempty" jsonschema:"owning executable or app name, ignoring case, with or without .exe/.app, e.g. GRW.exe"`
+	Title string   `json:"title,omitempty" jsonschema:"substring of the title, ignoring case"`
+}
+
+func (s windowSel) empty() bool { return s == windowSel{} }
+
+func (s windowSel) String() string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func (s windowSel) match(w windowInfo) bool {
+	app := func(n string) string {
+		n = strings.ToLower(n)
+		return strings.TrimSuffix(strings.TrimSuffix(n, ".exe"), ".app")
+	}
+	return (s.ID == 0 || w.ID == s.ID) &&
+		(s.PID == 0 || w.PID == s.PID) &&
+		(s.App == "" || app(w.App) == app(s.App)) &&
+		(s.Title == "" || strings.Contains(strings.ToLower(w.Title), strings.ToLower(s.Title)))
+}
+
+// find returns the front-most shown match, else the front-most match (a
+// minimized window), else an error.
+func (s windowSel) find() (windowInfo, error) {
+	if s.empty() {
+		return windowInfo{}, fmt.Errorf("window: give id, pid, app or title")
+	}
 	ws, err := listWindows()
 	if err != nil {
 		return windowInfo{}, err
 	}
-	i := slices.IndexFunc(ws, func(w windowInfo) bool { return w.ID == id })
-	if i < 0 {
-		return windowInfo{}, fmt.Errorf("no window %d", id)
+	var hidden *windowInfo
+	for i, w := range ws {
+		switch {
+		case !s.match(w):
+		case w.shown():
+			return w, nil
+		case hidden == nil:
+			hidden = &ws[i]
+		}
 	}
-	return ws[i], nil
+	if hidden != nil {
+		return *hidden, nil
+	}
+	return windowInfo{}, fmt.Errorf("no window matches %s", s)
 }
 
 type windowsArgs struct {
-	Title string `json:"title,omitempty" jsonschema:"only windows whose title or app name contains this, ignoring case; empty = all"`
+	windowSel
 }
 
 func runWindows(a windowsArgs) ([]windowInfo, error) {
@@ -71,10 +122,7 @@ func runWindows(a windowsArgs) ([]windowInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := strings.ToLower(a.Title)
-	return slices.DeleteFunc(ws, func(w windowInfo) bool {
-		return !strings.Contains(strings.ToLower(w.Title), q) && !strings.Contains(strings.ToLower(w.App), q)
-	}), nil
+	return slices.DeleteFunc(ws, func(w windowInfo) bool { return !a.match(w) }), nil
 }
 
 // pxRect is a rectangle relative to a window or display.
@@ -88,70 +136,151 @@ type pxRect struct {
 // areaArgs picks a screen area: a display or a window, optionally narrowed to
 // a rectangle inside it.
 type areaArgs struct {
-	Display int      `json:"display,omitempty" jsonschema:"display index, 0 = primary; ignored when window is set"`
-	Window  windowID `json:"window,omitempty" jsonschema:"window id from the windows tool: the area is that window's frame as it shows on screen, so anything overlapping it is captured too"`
-	Rect    *pxRect  `json:"rect,omitempty" jsonschema:"only this rectangle of the window or display, in screen pixels (macOS points) from its top-left corner; clipped to it"`
+	Display    int        `json:"display,omitempty" jsonschema:"display index, 0 = primary; ignored when window is set"`
+	Window     *windowSel `json:"window,omitempty" jsonschema:"a window, by id, pid, app and/or title, looked up again on every call. Captures the window's own pixels, even where other windows cover it, and DirectX/borderless games (not exclusive fullscreen); minimized windows cannot be captured"`
+	FromScreen bool       `json:"from_screen,omitempty" jsonschema:"with window: copy the window's frame from the screen instead, including whatever covers it"`
+	Rect       *pxRect    `json:"rect,omitempty" jsonschema:"only this rectangle of the window or display, in screen pixels (macOS points) from its top-left corner; clipped to it"`
 }
 
-func (a areaArgs) resolve() (image.Rectangle, error) {
-	var base image.Rectangle
-	if a.Window != 0 {
-		w, err := findWindow(a.Window)
+// displayBounds is display i in screen coordinates.
+func displayBounds(i int) (image.Rectangle, error) {
+	if i < 0 || i >= screenshot.NumActiveDisplays() {
+		return image.Rectangle{}, fmt.Errorf("no display %d", i)
+	}
+	return screenshot.GetDisplayBounds(i), nil
+}
+
+// sub is r narrowed to rect (relative to r's top-left), clipped to r.
+func sub(r image.Rectangle, rect *pxRect) (image.Rectangle, error) {
+	if rect != nil {
+		r = image.Rect(rect.X, rect.Y, rect.X+rect.W, rect.Y+rect.H).Add(r.Min).Intersect(r)
+	}
+	if r.Empty() {
+		return r, fmt.Errorf("empty area")
+	}
+	return r, nil
+}
+
+// capture returns the area's pixels and its rectangle in screen coordinates.
+func (a areaArgs) capture() (*image.RGBA, image.Rectangle, error) {
+	if a.Window == nil {
+		b, err := displayBounds(a.Display)
 		if err != nil {
-			return base, err
+			return nil, b, err
 		}
-		base = w.bounds()
-	} else {
-		if a.Display < 0 || a.Display >= screenshot.NumActiveDisplays() {
-			return base, fmt.Errorf("no display %d", a.Display)
-		}
-		base = screenshot.GetDisplayBounds(a.Display)
+		return screenArea(b, a.Rect)
 	}
-	if a.Rect != nil {
-		r := image.Rect(a.Rect.X, a.Rect.Y, a.Rect.X+a.Rect.W, a.Rect.Y+a.Rect.H).Add(base.Min)
-		base = r.Intersect(base)
+	w, err := a.Window.find()
+	if err != nil {
+		return nil, image.Rectangle{}, err
 	}
-	if base.Empty() {
-		return base, fmt.Errorf("empty area")
+	if a.FromScreen {
+		return screenArea(w.bounds(), a.Rect)
 	}
-	return base, nil
+	if !w.shown() {
+		return nil, image.Rectangle{}, fmt.Errorf("window %d is %s; focus_window restores it", w.ID, w.State)
+	}
+	img, err := captureWindow(w)
+	if err != nil {
+		return nil, image.Rectangle{}, fmt.Errorf("window capture: %w", err)
+	}
+	r, err := sub(w.bounds(), a.Rect)
+	if err != nil {
+		return nil, r, err
+	}
+	// The window image covers w.bounds() with its top-left at (0, 0).
+	return cropRGBA(img, r.Sub(w.bounds().Min)), r, nil
 }
 
-func (a areaArgs) capture() (*image.RGBA, error) {
-	r, err := a.resolve()
+func screenArea(base image.Rectangle, rect *pxRect) (*image.RGBA, image.Rectangle, error) {
+	r, err := sub(base, rect)
 	if err != nil {
-		return nil, err
+		return nil, r, err
 	}
-	return screenshot.Capture(r.Min.X, r.Min.Y, r.Dx(), r.Dy())
+	img, err := screenshot.Capture(r.Min.X, r.Min.Y, r.Dx(), r.Dy())
+	return img, r, err
+}
+
+// cropRGBA copies r out of img into a new image with its origin at (0, 0).
+func cropRGBA(img *image.RGBA, r image.Rectangle) *image.RGBA {
+	r = r.Intersect(img.Bounds())
+	out := image.NewRGBA(image.Rect(0, 0, r.Dx(), r.Dy()))
+	draw.Copy(out, image.Point{}, img, r, draw.Src, nil)
+	return out
+}
+
+// fitRGBA scales img to w x h; a window capture can differ from the window's
+// frame in screen units by its scale factor or a pixel of border.
+func fitRGBA(img *image.RGBA, w, h int) *image.RGBA {
+	if img.Bounds().Dx() == w && img.Bounds().Dy() == h {
+		return img
+	}
+	out := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.ApproxBiLinear.Scale(out, out.Bounds(), img, img.Bounds(), draw.Src, nil)
+	return out
 }
 
 // maxZoom bounds the zoom factor so one screenshot stays a sane size.
 const maxZoom = 8
 
-func captureArea(a screenshotArgs) ([]byte, error) {
-	img, err := a.areaArgs.capture()
+// zoomRGBA scales img by z (0 or 1 = unchanged).
+func zoomRGBA(img *image.RGBA, z float64) (*image.RGBA, error) {
+	if z == 0 || z == 1 {
+		return img, nil
+	}
+	if z < 0 || z > maxZoom {
+		return nil, fmt.Errorf("zoom must be within 0..%d", maxZoom)
+	}
+	b := img.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, max(1, int(float64(b.Dx())*z)), max(1, int(float64(b.Dy())*z))))
+	scaler := draw.Scaler(draw.ApproxBiLinear)
+	if z > 1 {
+		scaler = draw.NearestNeighbor // keep pixels crisp when enlarging
+	}
+	scaler.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
+	return dst, nil
+}
+
+// shot captures a zoomed PNG of the area.
+func shot(a areaArgs, zoom float64) ([]byte, error) {
+	img, _, err := a.capture()
 	if err != nil {
 		return nil, err
 	}
-	var out image.Image = img
-	if z := a.Zoom; z != 0 && z != 1 {
-		if z < 0 || z > maxZoom {
-			return nil, fmt.Errorf("zoom must be within 0..%d", maxZoom)
-		}
-		b := img.Bounds()
-		dst := image.NewRGBA(image.Rect(0, 0, max(1, int(float64(b.Dx())*z)), max(1, int(float64(b.Dy())*z))))
-		scaler := draw.Scaler(draw.ApproxBiLinear)
-		if z > 1 {
-			scaler = draw.NearestNeighbor // keep pixels crisp when enlarging
-		}
-		scaler.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
-		out = dst
+	if img, err = zoomRGBA(img, zoom); err != nil {
+		return nil, err
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, out); err != nil {
+	if err := png.Encode(&buf, img); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+const (
+	maxBurst      = 20 // screenshots in one call
+	maxBurstPause = 10 * time.Second
+)
+
+// captureShots takes a.Count screenshots (default 1), IntervalMs apart.
+func captureShots(a screenshotArgs) ([][]byte, error) {
+	n := cmp.Or(a.Count, 1)
+	pause := time.Duration(a.IntervalMs) * time.Millisecond
+	if n < 1 || n > maxBurst || pause < 0 || pause > maxBurstPause {
+		return nil, fmt.Errorf("count must be within 1..%d and interval_ms within 0..%d", maxBurst, maxBurstPause.Milliseconds())
+	}
+	var out [][]byte
+	for i := range n {
+		if i > 0 {
+			time.Sleep(pause)
+		}
+		png, err := shot(a.areaArgs, a.Zoom)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, png)
+	}
+	return out, nil
 }
 
 // ---- colour ----
@@ -320,7 +449,7 @@ func runWait(a waitArgs) (waitResult, error) {
 	defer cancel()
 	defer unregisterJob(registerJob(cancel, jobInfo{From: "agent", Line: "wait for screen area " + string(a.Until), Started: time.Now()}))
 	start := time.Now()
-	first, err := a.capture()
+	first, _, err := a.capture()
 	if err != nil {
 		return waitResult{}, err
 	}
@@ -339,67 +468,58 @@ func runWait(a waitArgs) (waitResult, error) {
 		case <-ctx.Done():
 		case <-time.After(interval):
 		}
-		if img, err = a.capture(); err != nil {
+		if img, _, err = a.capture(); err != nil {
 			return waitResult{}, err
 		}
 	}
 }
 
-// ---- input scripts ----
 
-// maxStepDelay bounds one step's delay; a whole script must finish within the
-// request's read deadline.
-const maxStepDelay = 60 * time.Second
+// ---- focus ----
 
-// runInput runs a, or its steps in order, each after its delay.
-func runInput(a inputArgs) error {
-	if len(a.Steps) == 0 {
-		return runStep(a)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	defer unregisterJob(registerJob(cancel, jobInfo{From: "agent", Line: fmt.Sprintf("input script, %d steps", len(a.Steps)), Started: time.Now()}))
-	for i, s := range a.Steps {
-		if len(s.Steps) > 0 {
-			return fmt.Errorf("step %d: steps do not nest", i)
-		}
-		d := time.Duration(s.DelayMs) * time.Millisecond
-		if d < 0 || d > maxStepDelay {
-			return fmt.Errorf("step %d: delay_ms must be within 0..%d", i, maxStepDelay.Milliseconds())
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("step %d: stopped by the kill switch", i)
-		case <-time.After(d):
-		}
-		if s.Mouse == "" && s.Text == "" && s.Key == "" {
-			continue // a pure delay
-		}
-		if err := runStep(s); err != nil {
-			return fmt.Errorf("step %d: %w", i, err)
-		}
-	}
-	return nil
+type focusArgs struct {
+	Window         windowSel `json:"window" jsonschema:"the window, by id, pid, app and/or title"`
+	MinimizeOthers bool      `json:"minimize_others,omitempty" jsonschema:"if the OS refuses to focus it, minimize every other app's windows (macOS: hide the other apps) and try again"`
 }
 
-func runStep(a inputArgs) error {
-	if a.Window != 0 && a.Mouse != "" {
-		w, err := findWindow(a.Window)
-		if err != nil {
-			return err
+type focusResult struct {
+	Focused         bool       `json:"focused"`                    // the window has keyboard focus now
+	Method          string     `json:"method,omitempty"`           // what got it there
+	Refused         string     `json:"refused,omitempty"`          // why the OS said no
+	MinimizedOthers int        `json:"minimized_others,omitempty"` // windows moved out of the way
+	Window          windowInfo `json:"window"`                     // the window as it is now
+}
+
+// focusSettle is how long the window manager gets before focus is checked.
+const focusSettle = 150 * time.Millisecond
+
+func runFocus(a focusArgs) (focusResult, error) {
+	w, err := a.Window.find()
+	if err != nil {
+		return focusResult{}, err
+	}
+	var r focusResult
+	r.Method, err = raiseWindow(w)
+	if err != nil && a.MinimizeOthers {
+		r.Refused = err.Error()
+		ws, _ := listWindows()
+		for _, o := range ws {
+			if o.PID != w.PID && o.shown() && minimizeWindow(o) == nil {
+				r.MinimizedOthers++
+			}
 		}
-		// window pixels -> fractions of the primary display, as injection takes them
-		pb := screenshot.GetDisplayBounds(0)
-		a.X = (float64(w.X) + a.X - float64(pb.Min.X)) / float64(pb.Dx())
-		a.Y = (float64(w.Y) + a.Y - float64(pb.Min.Y)) / float64(pb.Dy())
-		// ponytail: primary display only; windows on other displays need virtual-desktop injection
+		r.Method, err = raiseWindow(w)
+		if err == nil {
+			r.Method += " after minimizing others"
+		}
 	}
-	var err error
-	if a.Mouse != "" {
-		err = mouseInput(a)
+	if err != nil {
+		r.Refused = err.Error()
 	}
-	if err == nil && (a.Text != "" || a.Key != "" || a.Mouse == "") {
-		err = sendInput(a)
+	time.Sleep(focusSettle)
+	if now, err := (windowSel{ID: w.ID}).find(); err == nil {
+		r.Window = now
 	}
-	return err
+	r.Focused = r.Window.Focused
+	return r, nil
 }
