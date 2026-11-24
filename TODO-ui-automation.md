@@ -26,7 +26,7 @@ Decisions:
 - [ ] 6  wait_area until=text / text_gone
 - [ ] 7  wait_window until=appears|gone|focused
 - [x] 11 capture inside steps; screenshot burst (count, interval_ms)
-- [x] MCP descriptions + instructions + landrop skill + README
+- [x] MCP descriptions + instructions + README
 - [x] deploy Mac + peers (build ccd OCR fix); verified on Workhorse: own-pixel
       capture of covered GRW, read_text, wait_area text, wait_window focused, status.elevated
 - [ ] verify focus_window, key_mode scan/hold, background input, minimize_others

@@ -17,7 +17,17 @@ Requires Go and a C compiler (Xcode command line tools on macOS, MSYS2/MinGW on 
 ```sh
 go build -o landrop .
 go test ./...
+# Windows from macOS (mingw-w64):
+GOOS=windows GOARCH=amd64 CGO_ENABLED=1 CC=x86_64-w64-mingw32-gcc go build -ldflags "-H windowsgui" -o landrop.exe .
 ```
+
+Build releases from a clean checkout (`git worktree add --detach /tmp/lw HEAD`):
+`status` reports the build as commit and time, marked `dirty` if built from
+uncommitted changes. To put a build into the Mac app: quit LANdrop, copy it to
+`LANdrop.app/Contents/MacOS/landrop`, `codesign --force --sign - LANdrop.app`,
+reopen. Peers: `update_peer` (see Self-update). The app ID is fixed in code
+(`appID` in main.go), so any build keeps its preferences (name, passphrase,
+remote-control toggle).
 
 Prebuilt binaries: [Releases](../../releases). `latest` tracks the main branch. The macOS app is unsigned: right-click, Open on first launch, or `xattr -dr com.apple.quarantine LANdrop.app`.
 
@@ -25,7 +35,9 @@ Prebuilt binaries: [Releases](../../releases). `latest` tracks the main branch. 
 
 An LLM agent can orchestrate the machines on your LAN through LANdrop. The
 running app serves an MCP server on `http://127.0.0.1:7788` (localhost only,
-never reachable from the network). Point any MCP-capable agent at that URL.
+never reachable from the network). Point any MCP-capable agent at that URL,
+e.g. `claude mcp add --scope user --transport http landrop http://127.0.0.1:7788`.
+The server describes itself (instructions and per-tool descriptions).
 
 Tools: `list_peers`, `status` (running transfers and exec jobs of this machine
 or a peer), `log` (a machine's log lines), `hotspot` (switch the LAN to hotspot mode or back), `send_file`
