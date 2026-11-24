@@ -87,6 +87,14 @@ func TestLiveUI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("colours %+v", colorsOf(img))
+	txt, err := runReadText(readTextArgs{areaArgs: areaArgs{Window: sel}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("text %q, %d lines", txt.Text, len(txt.Lines))
+	if ww, err := runWaitWindow(waitWindowArgs{Window: windowSel{ID: w.ID}, Until: windowAppears, Timeout: 1}); err != nil || !ww.Met {
+		t.Fatalf("wait_window appears: %v %+v", err, ww)
+	}
 	r, err := runWait(waitArgs{areaArgs: areaArgs{Window: sel}, Until: waitChange, Share: 1, Timeout: 1})
 	if err != nil || r.Met {
 		t.Fatalf("wait should time out: %v %+v", err, r)

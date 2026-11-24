@@ -66,6 +66,16 @@ type waitIn struct {
 	waitArgs
 }
 
+type readTextIn struct {
+	localTargetIn
+	readTextArgs
+}
+
+type waitWindowIn struct {
+	localTargetIn
+	waitWindowArgs
+}
+
 type inputIn struct {
 	localTargetIn
 	inputScript
@@ -303,11 +313,11 @@ func startMCP() {
 // mcpInstructions is what every MCP client is told about the server as a whole.
 const mcpInstructions = `LANdrop drives the LANdrop machines on this LAN. This machine is the gateway; list_peers lists the others (not this one).
 
-Targets: every tool that acts on machines takes peers, a list of peer names (or ids, which change on every restart) from list_peers; there is no "all" option. Tools that can also act on this machine (status, log, disk_free, clipboard, screenshot, send_input, windows, area_color, wait_area, open_screen) accept its own name, and an empty peers list means this machine only. The tool runs on all named machines in parallel and replies {"results": [{"peer", "result" | "error"}]} in the given order; one unknown name fails the whole call.
+Targets: every tool that acts on machines takes peers, a list of peer names (or ids, which change on every restart) from list_peers; there is no "all" option. Tools that can also act on this machine (status, log, disk_free, clipboard, screenshot, send_input, focus_window, windows, area_color, read_text, wait_area, wait_window, open_screen) accept its own name, and an empty peers list means this machine only. The tool runs on all named machines in parallel and replies {"results": [{"peer", "result" | "error"}]} in the given order; one unknown name fails the whole call.
 
 Access: a peer obeys only with Allow Remote Control on and the same passphrase as this machine. On this machine the tools run in process, without that gate.
 
-GUI automation: windows finds a window (id, frame, state, focus). screenshot, area_color and wait_area work on a display, a window (window: id) or a rect inside either. Coordinates are screen pixels (macOS points) from the top-left of the primary display, the same units as a zoom-1 screenshot. send_input takes x, y as 0..1 fractions of the primary display, or with window as pixels inside it; steps runs a timed script of mouse, key and text actions on the machine. wait_area blocks until an area changes or turns a colour, so an agent can wait for the UI. macOS machines need Screen Recording (screenshots, window titles) and Accessibility (input).
+GUI automation: windows lists windows (id, pid, app, title, frame, state, focus, DPI scale, elevated). The other GUI tools take window as an object {id?, pid?, app?, title?} (app e.g. "GRW.exe", title a substring), looked up again on every call, so it survives restarts; the front-most shown match wins. screenshot, area_color, read_text and wait_area work on a display, a window or a rect inside either; a window is captured from its own pixels, even when covered. Coordinates are screen pixels (macOS points), in a window or display relative to its top-left, the units of a zoom-1 screenshot. focus_window raises and focuses a window (games take input only while focused) and reports when the OS refuses. send_input clicks at 0..1 fractions of a display or at pixels inside a window, sends keys as virtual keys or hardware scan codes (key_mode scan, for games) with down/up/hold, and steps runs a timed script on the machine, with screenshots in between. wait_area blocks until an area changes, turns a colour or shows/loses a text; wait_window until a window appears, goes or gets focus. Input into an elevated window needs LANdrop elevated too (status.elevated). macOS machines need Screen Recording (screenshots, window titles, OCR) and Accessibility (input).
 
 Files: push and pull copy files or folders by delta and run detached (poll status for sync_jobs); send_file drops a file into a peer's Downloads. update_peer upgrades a peer's LANdrop in place.`
 
@@ -432,7 +442,7 @@ func newMCPServer() *mcp.Server {
 		})
 
 	addPeersTool(s, &mcp.Tool{Name: "windows",
-		Description: "List a machine's top-level windows, front to back: id (for the window parameter of screenshot, area_color, wait_area and send_input), title, app, pid, frame x/y/w/h in screen pixels (macOS points), state and whether it has focus. state is visible, minimized or maximized on Windows; visible or offscreen on macOS (offscreen = minimized, hidden or on another Space). On macOS titles need the Screen Recording permission. To check that a window is present, filter by title and test for an empty list."},
+		Description: "List a machine's top-level windows, front to back, optionally only those matching window {id, pid, app, title}: id, title, app, pid, frame x/y/w/h in screen pixels (macOS points), state, whether it has focus, scale (DPI scale, 1 = 96 dpi on Windows, 2 = Retina) and elevated (Windows: the process runs as administrator; input into it needs LANdrop elevated too). state is visible, minimized or maximized on Windows; visible or offscreen on macOS (offscreen = minimized, hidden or on another Space). On macOS titles need the Screen Recording permission. To check that a window is present, filter and test for an empty list; to wait for one, use wait_window."},
 		func(in windowsIn, p *peer) ([]windowInfo, error) {
 			r, err := okControl(p, "windows", in.windowsArgs)
 			return r.Windows, err
@@ -449,13 +459,33 @@ func newMCPServer() *mcp.Server {
 		})
 
 	addPeersTool(s, &mcp.Tool{Name: "wait_area",
-		Description: "Block until a screen area (display, window or a rectangle in either) changes or turns mostly a colour, then return; this is how to be alerted, e.g. until=color color=#00ff00 share=0.6 waits for a rectangle to go mostly green. The machine captures the area every interval_ms and compares locally, so nothing crosses the network until it returns. Returns met (false = timed out), after_ms, the last measured share and the area's colours (as area_color). The kill switch on the machine ends the wait."},
+		Description: "Block until a screen area (display, window or a rectangle in either) changes, turns mostly a colour, or shows or loses a text, then return; this is how to be alerted, e.g. until=color color=#00ff00 share=0.6 waits for a rectangle to go mostly green, until=text text=\"Loading\" until a label appears (OCR as in read_text; text_gone until it disappears). The machine captures the area every interval_ms and compares locally, so nothing crosses the network until it returns. Returns met (false = timed out), after_ms, the last measured share, the area's colours (as area_color) and, for text waits, its text. The kill switch on the machine ends the wait."},
 		func(in waitIn, p *peer) (waitResult, error) {
 			r, err := okControl(p, "wait_area", in.waitArgs)
 			if r.Wait == nil {
 				return waitResult{}, err
 			}
 			return *r.Wait, err
+		})
+
+	addPeersTool(s, &mcp.Tool{Name: "read_text",
+		Description: "Read the text in a screen area (display, window or a rectangle in either) by OCR: Windows.Media.Ocr in the user's languages on Windows, Vision on macOS. Returns text (lines joined by newlines) and lines, each with its words, every one with x, y, w, h in screen pixels (macOS points) relative to the window or display, so a word can be clicked with send_input at window-relative x+w/2, y+h/2. zoom (default 2) enlarges small UI text before recognising."},
+		func(in readTextIn, p *peer) (textResult, error) {
+			r, err := okControl(p, "read_text", in.readTextArgs)
+			if r.Text == nil {
+				return textResult{}, err
+			}
+			return *r.Text, err
+		})
+
+	addPeersTool(s, &mcp.Tool{Name: "wait_window",
+		Description: "Block until a window {id, pid, app, title} appears (is shown), is gone (closed, minimized or its process ended) or has focus, then return met (false = timed out), after_ms and the matching window. The machine checks every interval_ms locally. The kill switch on the machine ends the wait."},
+		func(in waitWindowIn, p *peer) (windowWait, error) {
+			r, err := okControl(p, "wait_window", in.waitWindowArgs)
+			if r.WinWait == nil {
+				return windowWait{}, err
+			}
+			return *r.WinWait, err
 		})
 
 	addPeersTool(s, &mcp.Tool{Name: "clipboard",

@@ -22,3 +22,5 @@ func vkKey(string, bool) error                           { return errNoUI }
 func postKey(windowID, string, pcScan, bool) error       { return errNoUI }
 func postChar(windowID, rune) error                      { return errNoUI }
 func postMouse(windowID, image.Point, remoteEvent) error { return errNoUI }
+
+func ocrImage(*image.RGBA) ([]rawLine, error) { return nil, errNoUI }

@@ -135,14 +135,16 @@ type ctrlResp struct {
 	Exists  bool         `json:"exists,omitempty"`
 	IsDir   bool         `json:"is_dir,omitempty"`
 	Entries []scanEntry  `json:"entries,omitempty"`
-	Imgs    [][]byte     `json:"imgs,omitempty"`    // PNGs, for screenshot and capture steps (JSON-encoded as base64)
-	Stat    *status      `json:"stat,omitempty"`    // for status
-	Log     []string     `json:"log,omitempty"`     // for log
-	Free    uint64       `json:"free,omitempty"`    // for a disk request
-	Windows []windowInfo `json:"windows,omitempty"` // for windows
-	Colors  *areaColor   `json:"colors,omitempty"`  // for area_color
-	Wait    *waitResult  `json:"wait,omitempty"`    // for wait_area
-	Focus   *focusResult `json:"focus,omitempty"`   // for focus_window
+	Imgs    [][]byte     `json:"imgs,omitempty"`     // PNGs, for screenshot and capture steps (JSON-encoded as base64)
+	Stat    *status      `json:"stat,omitempty"`     // for status
+	Log     []string     `json:"log,omitempty"`      // for log
+	Free    uint64       `json:"free,omitempty"`     // for a disk request
+	Windows []windowInfo `json:"windows,omitempty"`  // for windows
+	Colors  *areaColor   `json:"colors,omitempty"`   // for area_color
+	Wait    *waitResult  `json:"wait,omitempty"`     // for wait_area
+	Focus   *focusResult `json:"focus,omitempty"`    // for focus_window
+	Text    *textResult  `json:"text,omitempty"`     // for read_text
+	WinWait *windowWait  `json:"win_wait,omitempty"` // for wait_window
 }
 
 // handleDisk answers a "disk" request: the bytes left where received files
@@ -345,6 +347,22 @@ func runOp(op string, data json.RawMessage, from string) (resp ctrlResp, ok bool
 			return ctrlResp{Err: err.Error()}, true
 		}
 		return ctrlResp{OK: true, Wait: &w}, true
+	case "read_text":
+		var a readTextArgs
+		json.Unmarshal(data, &a)
+		t, err := runReadText(a)
+		if err != nil {
+			return ctrlResp{Err: err.Error()}, true
+		}
+		return ctrlResp{OK: true, Text: &t}, true
+	case "wait_window":
+		var a waitWindowArgs
+		json.Unmarshal(data, &a)
+		w, err := runWaitWindow(a)
+		if err != nil {
+			return ctrlResp{Err: err.Error()}, true
+		}
+		return ctrlResp{OK: true, WinWait: &w}, true
 	case "clipboard":
 		var a clipArgs
 		json.Unmarshal(data, &a)

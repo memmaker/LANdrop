@@ -389,13 +389,17 @@ func changedShare(a, b *image.RGBA) float64 {
 type waitCond string
 
 const (
-	waitChange waitCond = "change" // share of pixels differ from the first capture
-	waitColor  waitCond = "color"  // share of pixels are near color
+	waitChange   waitCond = "change"    // share of pixels differ from the first capture
+	waitColor    waitCond = "color"     // share of pixels are near color
+	waitText     waitCond = "text"      // OCR finds text
+	waitTextGone waitCond = "text_gone" // OCR no longer finds text
 )
 
 type waitArgs struct {
 	areaArgs
-	Until      waitCond `json:"until" jsonschema:"change: wait until share of the area's pixels differ from when the wait began (default share 0.01); color: wait until share of its pixels are within tolerance of color (default share 0.5)"`
+	Until      waitCond `json:"until" jsonschema:"change: wait until share of the area's pixels differ from when the wait began (default share 0.01); color: wait until share of its pixels are within tolerance of color (default share 0.5); text / text_gone: wait until text appears in / disappears from the area, read by OCR as in read_text"`
+	Text       string   `json:"text,omitempty" jsonschema:"for until=text or text_gone: text to look for, a case-insensitive substring of the recognised text (words joined by spaces, lines by newlines)"`
+	Zoom       float64  `json:"zoom,omitempty" jsonschema:"for until=text or text_gone: enlarge before recognising, as in read_text; default 2"`
 	Color      rgbHex   `json:"color,omitempty" jsonschema:"for until=color: target colour as #rrggbb, e.g. #008080 for teal; use area_color to sample a real one"`
 	Tolerance  int      `json:"tolerance,omitempty" jsonschema:"for until=color: max RGB distance (Euclidean, 0..441) a pixel may be from color; default 40"`
 	Share      float64  `json:"share,omitempty" jsonschema:"fraction 0..1 of the area's pixels the condition needs"`
@@ -404,10 +408,11 @@ type waitArgs struct {
 }
 
 type waitResult struct {
-	Met     bool      `json:"met"`      // false = timed out
-	AfterMs int64     `json:"after_ms"` // since the wait began
-	Share   float64   `json:"share"`    // last measured share (changed or near the colour)
-	Colors  areaColor `json:"colors"`   // the area's colours at the end
+	Met     bool      `json:"met"`            // false = timed out
+	AfterMs int64     `json:"after_ms"`       // since the wait began
+	Share   float64   `json:"share"`          // last measured share (changed or near the colour)
+	Colors  areaColor `json:"colors"`         // the area's colours at the end
+	Text    string    `json:"text,omitempty"` // for until=text/text_gone: the area's text at the end
 }
 
 const (
@@ -432,8 +437,16 @@ func runWait(a waitArgs) (waitResult, error) {
 			return waitResult{}, err
 		}
 		target, share = c, cmp.Or(share, defaultColorShare)
+	case waitText, waitTextGone:
+		if a.Text == "" {
+			return waitResult{}, fmt.Errorf("until=%s needs text", a.Until)
+		}
+		if a.Zoom < 0 || a.Zoom > maxZoom {
+			return waitResult{}, fmt.Errorf("zoom must be within 0..%d", maxZoom)
+		}
+		share = 1
 	default:
-		return waitResult{}, fmt.Errorf("until must be change or color, not %q", a.Until)
+		return waitResult{}, fmt.Errorf("until must be change, color, text or text_gone, not %q", a.Until)
 	}
 	timeout := time.Duration(cmp.Or(a.Timeout, defaultWaitTimeout)) * time.Second
 	if timeout > maxWaitTimeout*time.Second {
@@ -456,13 +469,24 @@ func runWait(a waitArgs) (waitResult, error) {
 	img := first
 	for {
 		var got float64
-		if a.Until == waitColor {
+		var text string
+		switch a.Until {
+		case waitColor:
 			got = shareNear(img, target, tol)
-		} else {
+		case waitChange:
 			got = changedShare(first, img)
+		default:
+			t, err := readImage(img, a.Rect, a.Zoom)
+			if err != nil {
+				return waitResult{}, err
+			}
+			if t.hasText(a.Text) == (a.Until == waitText) {
+				got = 1
+			}
+			text = t.Text
 		}
 		if got >= share || ctx.Err() != nil {
-			return waitResult{Met: got >= share, AfterMs: time.Since(start).Milliseconds(), Share: got, Colors: colorsOf(img)}, nil
+			return waitResult{Met: got >= share, AfterMs: time.Since(start).Milliseconds(), Share: got, Colors: colorsOf(img), Text: text}, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -521,4 +545,81 @@ func runFocus(a focusArgs) (focusResult, error) {
 	}
 	r.Focused = r.Window.Focused
 	return r, nil
+}
+
+// ---- wait for a window ----
+
+type windowCond string
+
+const (
+	windowAppears windowCond = "appears" // a matching window exists and is shown
+	windowGone    windowCond = "gone"    // no matching window is shown
+	windowFocused windowCond = "focused" // a matching window has focus
+)
+
+type waitWindowArgs struct {
+	Window     windowSel  `json:"window" jsonschema:"the window, by id, pid, app and/or title"`
+	Until      windowCond `json:"until" jsonschema:"appears: a matching window is shown (not minimized or offscreen); gone: none is shown any more (closed, minimized or the process ended); focused: a matching window has focus"`
+	Timeout    int        `json:"timeout,omitempty" jsonschema:"seconds to wait at most, up to 540; default 60"`
+	IntervalMs int        `json:"interval_ms,omitempty" jsonschema:"milliseconds between checks, at least 50; default 250"`
+}
+
+type windowWait struct {
+	Met     bool        `json:"met"` // false = timed out
+	AfterMs int64       `json:"after_ms"`
+	Window  *windowInfo `json:"window,omitempty"` // the matching window at the end, if any
+}
+
+func runWaitWindow(a waitWindowArgs) (windowWait, error) {
+	if a.Window.empty() {
+		return windowWait{}, fmt.Errorf("window needs id, pid, app or title")
+	}
+	switch a.Until {
+	case windowAppears, windowGone, windowFocused:
+	default:
+		return windowWait{}, fmt.Errorf("until must be appears, gone or focused, not %q", a.Until)
+	}
+	timeout := time.Duration(cmp.Or(a.Timeout, defaultWaitTimeout)) * time.Second
+	if timeout > maxWaitTimeout*time.Second {
+		return windowWait{}, fmt.Errorf("timeout must be at most %d s", maxWaitTimeout)
+	}
+	interval := max(minWaitInterval, time.Duration(a.IntervalMs)*time.Millisecond)
+	if a.IntervalMs == 0 {
+		interval = defaultWaitInterval
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	defer unregisterJob(registerJob(cancel, jobInfo{From: "agent", Line: "wait for window " + string(a.Until), Started: time.Now()}))
+	start := time.Now()
+	for {
+		ws, err := listWindows()
+		if err != nil {
+			return windowWait{}, err
+		}
+		var match *windowInfo
+		met := a.Until == windowGone
+		for _, w := range ws {
+			if !a.Window.match(w) || !w.shown() {
+				continue
+			}
+			if match == nil || (w.Focused && !match.Focused) {
+				match = &w
+			}
+			switch a.Until {
+			case windowAppears:
+				met = true
+			case windowGone:
+				met = false
+			case windowFocused:
+				met = met || w.Focused
+			}
+		}
+		if met || ctx.Err() != nil {
+			return windowWait{Met: met, AfterMs: time.Since(start).Milliseconds(), Window: match}, nil
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(interval):
+		}
+	}
 }
