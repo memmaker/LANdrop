@@ -38,7 +38,7 @@ All builds at once: `status {"peers": ["AirForceOne", "Workhorse", "Zephyr"]}`.
 - Window selector: GUI tools take `window: {id?, pid?, app?, title?}` (app
   like `"GRW.exe"`, case-insensitive, `.exe` optional; title a substring),
   looked up on every call (front-most shown match), so `{app: ...}` survives
-  game restarts. `windows {window?}` lists id, title, app, pid, frame, `state`,
+  game restarts. `windows {id?, pid?, app?, title?}` (flat) lists id, title, app, pid, frame, `state`,
   `focused`, `scale` (DPI) and `elevated`.
 - Capture: `screenshot {window, rect?, zoom?, count?, interval_ms?}` takes the
   window's own pixels (WGC/PrintWindow on Windows, ScreenCaptureKit on macOS
