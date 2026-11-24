@@ -30,7 +30,9 @@ never reachable from the network). Point any MCP-capable agent at that URL.
 Tools: `list_peers`, `status` (running transfers and exec jobs of this machine
 or a peer), `log` (a machine's log lines), `hotspot` (switch the LAN to hotspot mode or back), `send_file`
 (resumable send to a peer's Downloads), `exec` (run a shell command), `launch_app`, `screenshot`,
-`send_input` (type text or press a key/chord), `push` and `pull` (copy a
+`send_input` (mouse, text, keys, timed scripts), `windows`, `area_color` and
+`wait_area` (window list, colours of a screen area, wait for an area to change
+or turn a colour), `push` and `pull` (copy a
 file to or from a peer at an explicit path). Installing software is `exec` with
 `winget`/`brew`, optionally after `push` of an installer.
 

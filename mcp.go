@@ -47,20 +47,48 @@ type launchIn struct {
 }
 
 type screenshotIn struct {
-	targetIn
-	Display int `json:"display,omitempty" jsonschema:"display index, 0 = primary"`
+	localTargetIn
+	areaArgs
+	Zoom float64 `json:"zoom,omitempty" jsonschema:"scale the returned image, e.g. 2 to enlarge a small rect, 0.5 to shrink; up to 8; default 1. Coordinates stay in unscaled pixels"`
+}
+
+type windowsIn struct {
+	localTargetIn
+	windowsArgs
+}
+
+type areaIn struct {
+	localTargetIn
+	areaArgs
+}
+
+type waitIn struct {
+	localTargetIn
+	waitArgs
+}
+
+// inputStep is one mouse and/or keyboard action of send_input.
+type inputStep struct {
+	Text    string      `json:"text,omitempty" jsonschema:"literal text to type"`
+	Key     string      `json:"key,omitempty" jsonschema:"one key or chord, e.g. enter, tab, cmd+c, ctrl+shift+t"`
+	Mouse   mouseAction `json:"mouse,omitempty" jsonschema:"mouse action, done before text/key: move, click, double, down, up (down, move..., up = drag), scroll"`
+	X       float64     `json:"x,omitempty" jsonschema:"pointer x: 0..1 across the primary display (screenshot width fraction), or with window, pixels from the window's left edge (as in a screenshot of that window)"`
+	Y       float64     `json:"y,omitempty" jsonschema:"pointer y: 0..1 down the primary display, or with window, pixels from the window's top edge"`
+	Window  windowID    `json:"window,omitempty" jsonschema:"window id from the windows tool; makes x and y pixels inside it. The window must be on the primary display"`
+	Button  string      `json:"button,omitempty" jsonschema:"left (default), right or middle"`
+	DX      float32     `json:"dx,omitempty" jsonschema:"horizontal scroll for mouse=scroll, about 10 per wheel notch"`
+	DY      float32     `json:"dy,omitempty" jsonschema:"vertical scroll for mouse=scroll, about 10 per wheel notch; positive scrolls up"`
+	DelayMs int         `json:"delay_ms,omitempty" jsonschema:"in steps: milliseconds to wait before this step, up to 60000; a step with only a delay just waits"`
+}
+
+func (s inputStep) args() inputArgs {
+	return inputArgs{Text: s.Text, Key: s.Key, Mouse: s.Mouse, X: s.X, Y: s.Y, Window: s.Window, Button: s.Button, DX: s.DX, DY: s.DY, DelayMs: s.DelayMs}
 }
 
 type inputIn struct {
-	targetIn
-	Text   string      `json:"text,omitempty" jsonschema:"literal text to type"`
-	Key    string      `json:"key,omitempty" jsonschema:"one key or chord, e.g. enter, tab, cmd+c, ctrl+shift+t"`
-	Mouse  mouseAction `json:"mouse,omitempty" jsonschema:"mouse action, done before text/key: move, click, double, down, up (down, move..., up = drag), scroll"`
-	X      float64     `json:"x,omitempty" jsonschema:"pointer x, 0..1 across the peer's primary display (screenshot width fraction)"`
-	Y      float64     `json:"y,omitempty" jsonschema:"pointer y, 0..1 down the peer's primary display"`
-	Button string      `json:"button,omitempty" jsonschema:"left (default), right or middle"`
-	DX     float32     `json:"dx,omitempty" jsonschema:"horizontal scroll for mouse=scroll, about 10 per wheel notch"`
-	DY     float32     `json:"dy,omitempty" jsonschema:"vertical scroll for mouse=scroll, about 10 per wheel notch; positive scrolls up"`
+	localTargetIn
+	inputStep
+	Steps []inputStep `json:"steps,omitempty" jsonschema:"a script: these steps run in order on the machine, each after its delay_ms, instead of the single action; stops at the first failing step"`
 }
 
 type clipIn struct {
@@ -360,14 +388,14 @@ func newMCPServer() *mcp.Server {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "screenshot",
-		Description: "Capture a peer's screen and return it as a PNG image. On macOS the peer needs the Screen Recording permission." + " One text item naming the peer precedes each image (or carries its error)."},
+		Description: "Capture a machine's screen, or one window, or a rectangle inside either, and return it as a PNG image, optionally zoomed. Image pixels are screen pixels (macOS points) at zoom 1, the same units the windows tool and window-relative send_input use. On macOS the machine needs the Screen Recording permission." + " One text item naming the peer precedes each image (or carries its error)."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in screenshotIn) (*mcp.CallToolResult, struct{}, error) {
-			targets, err := resolveTargets(in.targetIn)
+			targets, err := resolveTargets(in.targetList())
 			if err != nil {
 				return nil, struct{}{}, err
 			}
 			shots := fanOut(targets, func(p *peer) ([]byte, error) {
-				r, err := okControl(p, "screenshot", screenshotArgs{Display: in.Display})
+				r, err := okControl(p, "screenshot", screenshotArgs{areaArgs: in.areaArgs, Zoom: in.Zoom})
 				return r.Img, err
 			})
 			res := &mcp.CallToolResult{}
@@ -382,9 +410,40 @@ func newMCPServer() *mcp.Server {
 		})
 
 	addPeersTool(s, &mcp.Tool{Name: "send_input",
-		Description: "Control a peer's mouse and keyboard: a mouse action at a position (move, click, double-click, button down/up for drags, scroll), then text to type and/or a key/chord. Positions are fractions 0..1 of the primary display, so a screenshot pixel (px, py) is x = px/width, y = py/height. On macOS the peer needs the Accessibility permission; on Windows LANdrop may need to run elevated."},
+		Description: "Control a machine's mouse and keyboard: a mouse action at a position (move, click, double-click, button down/up for drags, scroll), then text to type and/or a key/chord. Positions are fractions 0..1 of the primary display (a screenshot pixel (px, py) is x = px/width, y = py/height), or with window, pixels inside that window. steps runs a whole script with delays on the machine itself, so the timing does not depend on the network; delays are minimums (on macOS each text/key step takes some 50 ms itself). On macOS the machine needs the Accessibility permission; on Windows LANdrop may need to run elevated."},
 		func(in inputIn, p *peer) (ctrlResp, error) {
-			return callControl(p, "input", inputArgs{Text: in.Text, Key: in.Key, Mouse: in.Mouse, X: in.X, Y: in.Y, Button: in.Button, DX: in.DX, DY: in.DY})
+			a := in.inputStep.args()
+			for _, s := range in.Steps {
+				a.Steps = append(a.Steps, s.args())
+			}
+			return okControl(p, "input", a)
+		})
+
+	addPeersTool(s, &mcp.Tool{Name: "windows",
+		Description: "List a machine's top-level windows, front to back: id (for the window parameter of screenshot, area_color, wait_area and send_input), title, app, pid, frame x/y/w/h in screen pixels (macOS points), state and whether it has focus. state is visible, minimized or maximized on Windows; visible or offscreen on macOS (offscreen = minimized, hidden or on another Space). On macOS titles need the Screen Recording permission. To check that a window is present, filter by title and test for an empty list."},
+		func(in windowsIn, p *peer) ([]windowInfo, error) {
+			r, err := okControl(p, "windows", in.windowsArgs)
+			return r.Windows, err
+		})
+
+	addPeersTool(s, &mcp.Tool{Name: "area_color",
+		Description: "Measure the colours of a screen area (display, window or a rectangle in either): dominant colour and the top 5 colours, each as #rrggbb with its share 0..1 of the pixels (pixels are grouped into buckets of 16 shades per channel; a bucket reports its pixels' mean), and the mean colour of the whole area."},
+		func(in areaIn, p *peer) (areaColor, error) {
+			r, err := okControl(p, "area_color", in.areaArgs)
+			if r.Colors == nil {
+				return areaColor{}, err
+			}
+			return *r.Colors, err
+		})
+
+	addPeersTool(s, &mcp.Tool{Name: "wait_area",
+		Description: "Block until a screen area (display, window or a rectangle in either) changes or turns mostly a colour, then return; this is how to be alerted, e.g. until=color color=#00ff00 share=0.6 waits for a rectangle to go mostly green. The machine captures the area every interval_ms and compares locally, so nothing crosses the network until it returns. Returns met (false = timed out), after_ms, the last measured share and the area's colours (as area_color). The kill switch on the machine ends the wait."},
+		func(in waitIn, p *peer) (waitResult, error) {
+			r, err := okControl(p, "wait_area", in.waitArgs)
+			if r.Wait == nil {
+				return waitResult{}, err
+			}
+			return *r.Wait, err
 		})
 
 	addPeersTool(s, &mcp.Tool{Name: "clipboard",

@@ -69,6 +69,10 @@ type inputArgs struct {
 	Button string      `json:"button,omitempty"` // left (default), right, middle
 	DX     float32     `json:"dx,omitempty"`     // scroll amount, in screen-sharing scroll units
 	DY     float32     `json:"dy,omitempty"`
+	// Window: X, Y are pixels inside this window instead of display fractions.
+	Window  windowID    `json:"window,omitempty"`
+	DelayMs int         `json:"delay_ms,omitempty"` // as a step: wait this long first
+	Steps   []inputArgs `json:"steps,omitempty"`    // a script: run these in order instead
 }
 
 type mouseAction string
@@ -137,7 +141,8 @@ func clipboard(a clipArgs) (string, error) {
 }
 
 type screenshotArgs struct {
-	Display int `json:"display,omitempty"` // 0 = primary
+	areaArgs         // display (0 = primary) or window, optional rect inside it
+	Zoom     float64 `json:"zoom,omitempty"` // scale of the returned image; 0 = 1
 }
 
 type logArgs struct {
@@ -177,13 +182,16 @@ type ctrlResp struct {
 	Skipped int `json:"skipped,omitempty"`
 	Removed int `json:"removed,omitempty"`
 	// For list: whether the path exists, is a folder, and the tree below it.
-	Exists  bool        `json:"exists,omitempty"`
-	IsDir   bool        `json:"is_dir,omitempty"`
-	Entries []scanEntry `json:"entries,omitempty"`
-	Img     []byte      `json:"img,omitempty"`  // PNG, for screenshot (JSON-encoded as base64)
-	Stat    *status     `json:"stat,omitempty"` // for status
-	Log     []string    `json:"log,omitempty"`  // for log
-	Free    uint64      `json:"free,omitempty"` // for a disk request
+	Exists  bool         `json:"exists,omitempty"`
+	IsDir   bool         `json:"is_dir,omitempty"`
+	Entries []scanEntry  `json:"entries,omitempty"`
+	Img     []byte       `json:"img,omitempty"`     // PNG, for screenshot (JSON-encoded as base64)
+	Stat    *status      `json:"stat,omitempty"`    // for status
+	Log     []string     `json:"log,omitempty"`     // for log
+	Free    uint64       `json:"free,omitempty"`    // for a disk request
+	Windows []windowInfo `json:"windows,omitempty"` // for windows
+	Colors  *areaColor   `json:"colors,omitempty"`  // for area_color
+	Wait    *waitResult  `json:"wait,omitempty"`    // for wait_area
 }
 
 // handleDisk answers a "disk" request: the bytes left where received files
@@ -271,58 +279,14 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 	appendLog(fmt.Sprintf("remote %s from %s", h.Op, h.From))
 	setControlled(h.From + ": " + h.Op)
 	defer setControlled("")
+	if resp, ok := runOp(h.Op, h.Data, h.From); ok {
+		reply(resp)
+		return
+	}
 	switch h.Op {
-	case "exec":
-		var a execArgs
-		json.Unmarshal(h.Data, &a)
-		reply(runExec(a, h.From))
-	case "launch":
-		var a launchArgs
-		json.Unmarshal(h.Data, &a)
-		reply(runLaunch(a))
-	case "screenshot":
-		var a screenshotArgs
-		json.Unmarshal(h.Data, &a)
-		png, err := captureScreen(a.Display)
-		if err != nil {
-			reply(ctrlResp{Err: err.Error()})
-			return
-		}
-		reply(ctrlResp{OK: true, Img: png})
-	case "input":
-		var a inputArgs
-		json.Unmarshal(h.Data, &a)
-		var err error
-		if a.Mouse != "" {
-			err = mouseInput(a)
-		}
-		if err == nil && (a.Text != "" || a.Key != "" || a.Mouse == "") {
-			err = sendInput(a)
-		}
-		if err != nil {
-			reply(ctrlResp{Err: err.Error()})
-			return
-		}
-		reply(ctrlResp{OK: true})
-	case "clipboard":
-		var a clipArgs
-		json.Unmarshal(h.Data, &a)
-		text, err := clipboard(a)
-		if err != nil {
-			reply(ctrlResp{Err: err.Error()})
-			return
-		}
-		reply(ctrlResp{OK: true, Out: text})
 	case "screen":
 		reply(ctrlResp{OK: true})
 		serveScreen(c, r, h.From, remoteAllowed)
-	case "status":
-		s := snapshot()
-		reply(ctrlResp{OK: true, Stat: &s})
-	case "log":
-		var a logArgs
-		json.Unmarshal(h.Data, &a)
-		reply(ctrlResp{OK: true, Log: lastLog(a.Lines)})
 	case string(opPushFiles):
 		var a sessionArgs
 		json.Unmarshal(h.Data, &a)
@@ -366,6 +330,78 @@ func handleControl(c net.Conn, r *bufio.Reader, h header) {
 	default:
 		reply(ctrlResp{Err: "unknown op: " + h.Op})
 	}
+}
+
+// runOp runs a request that is answered by one reply. ok is false for ops that
+// stream (sessions, updates), which handleControl serves on the connection.
+// The MCP gateway calls it directly for this machine, past the remote-control gate.
+func runOp(op string, data json.RawMessage, from string) (resp ctrlResp, ok bool) {
+	switch op {
+	case "exec":
+		var a execArgs
+		json.Unmarshal(data, &a)
+		return runExec(a, from), true
+	case "launch":
+		var a launchArgs
+		json.Unmarshal(data, &a)
+		return runLaunch(a), true
+	case "screenshot":
+		var a screenshotArgs
+		json.Unmarshal(data, &a)
+		png, err := captureArea(a)
+		if err != nil {
+			return ctrlResp{Err: err.Error()}, true
+		}
+		return ctrlResp{OK: true, Img: png}, true
+	case "input":
+		var a inputArgs
+		json.Unmarshal(data, &a)
+		if err := runInput(a); err != nil {
+			return ctrlResp{Err: err.Error()}, true
+		}
+		return ctrlResp{OK: true}, true
+	case "windows":
+		var a windowsArgs
+		json.Unmarshal(data, &a)
+		ws, err := runWindows(a)
+		if err != nil {
+			return ctrlResp{Err: err.Error()}, true
+		}
+		return ctrlResp{OK: true, Windows: ws}, true
+	case "area_color":
+		var a areaArgs
+		json.Unmarshal(data, &a)
+		img, err := a.capture()
+		if err != nil {
+			return ctrlResp{Err: err.Error()}, true
+		}
+		c := colorsOf(img)
+		return ctrlResp{OK: true, Colors: &c}, true
+	case "wait_area":
+		var a waitArgs
+		json.Unmarshal(data, &a)
+		w, err := runWait(a)
+		if err != nil {
+			return ctrlResp{Err: err.Error()}, true
+		}
+		return ctrlResp{OK: true, Wait: &w}, true
+	case "clipboard":
+		var a clipArgs
+		json.Unmarshal(data, &a)
+		text, err := clipboard(a)
+		if err != nil {
+			return ctrlResp{Err: err.Error()}, true
+		}
+		return ctrlResp{OK: true, Out: text}, true
+	case "status":
+		s := snapshot()
+		return ctrlResp{OK: true, Stat: &s}, true
+	case "log":
+		var a logArgs
+		json.Unmarshal(data, &a)
+		return ctrlResp{OK: true, Log: lastLog(a.Lines)}, true
+	}
+	return ctrlResp{}, false
 }
 
 // expandHome turns a leading ~/ into the peer's home directory.
@@ -437,7 +473,18 @@ func runLaunch(a launchArgs) ctrlResp {
 
 // callControl sends a control request to p and returns its reply. Used by the
 // MCP tool handlers on the gateway machine.
+// A nil p is this machine: the op runs in process.
 func callControl(p *peer, op string, data any) (ctrlResp, error) {
+	if p == nil {
+		raw, err := json.Marshal(data)
+		if err != nil {
+			return ctrlResp{}, err
+		}
+		if r, ok := runOp(op, raw, myName()); ok {
+			return r, nil
+		}
+		return ctrlResp{}, fmt.Errorf("%s cannot run on this machine", op)
+	}
 	return request(p, "control", op, data)
 }
 

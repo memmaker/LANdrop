@@ -21,20 +21,33 @@ transfers stay on the path they started on.
 ## Tools
 
 `list_peers`, `status` (incl. `build`), `log`, `exec`, `launch_app`,
-`screenshot`, `send_input`, `clipboard`, `open_screen`, `push`,
+`screenshot`, `send_input`, `windows`, `area_color`, `wait_area`,
+`clipboard`, `open_screen`, `push`,
 `pull`, `send_file`, `hotspot`, `disk_free`, `update_peer`.
 
 Every tool that targets machines takes `peers`, a list of names (one peer =
 a list of one). It runs on all of them in parallel and replies
 `{"results": [{"peer", "result" | "error"}, ...]}` in the given order; one
 unknown name fails the whole call. `status`, `log`, `disk_free`, `clipboard`
-also accept this machine's own name, and empty `peers` = this machine only.
+and the GUI tools (`screenshot`, `send_input`, `windows`, `area_color`,
+`wait_area`) also accept this machine's own name, and empty `peers` = this machine only.
 All builds at once: `status {"peers": ["AirForceOne", "Workhorse", "Zephyr"]}`.
 `pull` to several peers puts each copy in `local/<peer name>`.
 
 - GUI control: `screenshot`, then `send_input` with `mouse` (move, click,
   double, down/up for drags, scroll) at `x`,`y` = pixel / screenshot size
-  (0..1), plus `text`/`key`.
+  (0..1), plus `text`/`key`. On this machine these run in process, without
+  the remote-control gate.
+- Windows: `windows {title?}` lists id, title, app, frame, `state`, `focused`.
+  Pass `window: <id>` to `screenshot`/`area_color`/`wait_area` to work on that
+  window's frame, plus `rect {x,y,w,h}` for a part of it; `screenshot` takes
+  `zoom` (e.g. 3 for a small rect). `send_input` with `window` takes `x`,`y`
+  in pixels inside the window (as in its screenshot at zoom 1).
+- Scripts: `send_input {steps: [{key, delay_ms}, {text}, {mouse, x, y}, ...]}`
+  runs on the machine with its own timing.
+- Colours: `area_color` gives the dominant/top colours as `#rrggbb` + share.
+  `wait_area {until: change}` or `{until: color, color: "#00ff00", share: 0.6}`
+  blocks until the area changes / turns mostly that colour (`met`), or `timeout`.
 - `clipboard {peers, text?}` reads, or sets then reads, the text clipboard.
 - `open_screen {peers}` opens a viewer window here, for the human; empty peers or this machine's name shows its own screen (in process, no remote-control gate).
 - `push`/`pull` are delta copies patched in place; `sent` in the
