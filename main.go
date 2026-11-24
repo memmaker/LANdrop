@@ -302,12 +302,10 @@ func main() {
 			go sendPath(p, path, filepath.Base(path), time.Now().Format(xferLayout))
 		}, w)
 	})
-	screenBtn := widget.NewButton("Screen…", func() { // no peer selected: this machine
-		var p *peer
-		if ps := sortedPeers(); selected >= 0 && selected < len(ps) {
-			p = ps[selected]
+	screenBtn := widget.NewButton("Screen…", func() {
+		if p := target(w); p != nil {
+			go openScreen(p)
 		}
-		go openScreen(p)
 	})
 	// Hotspot: one toggle for the whole LAN, see hotspot.go.
 	hotspotLabel := map[wifiMode]string{wifiRouter: "Hotspot", wifiHost: "Stop Hotspot", wifiClient: "Stop Hotspot"}

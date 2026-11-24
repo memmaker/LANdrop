@@ -73,8 +73,7 @@ Finder/Explorer or **Open** it.
 Select a peer and press **Screen…** to see its primary display in a new window
 and drive it with your mouse and keyboard, like VNC. The peer must allow remote
 control with the same passphrase; its banner shows the session and the
-**Kill switch** ends it. With no peer selected, **Screen…** shows this
-machine's own screen over loopback (needs remote control enabled here).
+**Kill switch** ends it.
 
 The peer captures only what changed: ScreenCaptureKit on macOS, DXGI Desktop
 Duplication on Windows 8+ (GDI on Windows 7), so an idle screen costs nothing.
