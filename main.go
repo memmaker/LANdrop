@@ -432,6 +432,15 @@ func main() {
 			go handle(c)
 		}
 	}()
+	// Starts hidden in the system tray (menu bar on macOS); closing the window
+	// hides it again, the tray's Quit ends LANdrop.
+	if d, ok := a.(desktop.App); ok {
+		d.SetSystemTrayMenu(fyne.NewMenu("LANdrop", fyne.NewMenuItem("Show LANdrop", w.Show)))
+		d.SetSystemTrayIcon(fyne.NewStaticResource("Icon.png", iconPNG))
+		w.SetCloseIntercept(w.Hide)
+		a.Run()
+		return
+	}
 	w.ShowAndRun()
 }
 
