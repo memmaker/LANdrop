@@ -52,7 +52,7 @@ jobs:
       - if: runner.os == 'Windows'
         run: |
           go version
-          fyne package -os windows -release
+          go build -ldflags "-H windowsgui" -o LANdrop.exe .   # icon from rsrc_windows_amd64.syso
           Compress-Archive LANdrop.exe landrop-${{ matrix.target }}.zip
       - uses: actions/upload-artifact@v6
         with:

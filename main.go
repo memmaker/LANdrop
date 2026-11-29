@@ -27,6 +27,10 @@ import (
 	"golang.org/x/net/ipv6"
 )
 
+// rsrc_windows_amd64.syso carries Icon.png as the Windows exe icon, so every go build embeds it.
+// Regenerate after changing Icon.png (macOS, mingw-w64):
+//go:generate sh -c "sips -z 256 256 Icon.png --out /tmp/landrop256.png && sips -s format ico /tmp/landrop256.png --out /tmp/landrop.ico && echo '1 ICON \"/tmp/landrop.ico\"' | x86_64-w64-mingw32-windres -O coff -o rsrc_windows_amd64.syso"
+
 //go:embed Icon.png
 var iconPNG []byte
 
