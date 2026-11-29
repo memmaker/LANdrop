@@ -396,14 +396,11 @@ func main() {
 		xfer := time.Now().Format(xferLayout)
 		for _, u := range uris {
 			root := u.Path()
-			filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
-					return nil
-				}
-				rel, _ := filepath.Rel(filepath.Dir(root), path)
-				go sendPath(p, path, filepath.ToSlash(rel), xfer)
-				return nil
-			})
+			if st, err := os.Stat(root); err == nil && st.IsDir() {
+				dropFolder(p, root)
+				continue
+			}
+			go sendPath(p, root, filepath.Base(root), xfer)
 		}
 	})
 	w.Resize(fyne.NewSize(800, 500))
@@ -432,6 +429,19 @@ func main() {
 		}
 	}()
 	w.ShowAndRun()
+}
+
+// dropFolder mirrors a folder dropped on the window into the peer's
+// Downloads/<folder>: an exact copy, so files the source lacks are removed
+// there. Removing needs the peer's trust, so it goes over push: the peer must
+// have remote control on and this machine's passphrase, else the job fails
+// with the reason in the log. The peer's "Subfolder per Transfer" does not
+// apply to it.
+func dropFolder(p *peer, root string) {
+	remote := "~/Downloads/" + filepath.Base(root)
+	startSync(p, sending, root, remote, func() (ctrlResp, error) {
+		return push(p, root, remote, syncOpts{Mode: syncMirror, Conns: defaultConns})
+	})
 }
 
 var sem = make(chan struct{}, 4) // ponytail: max 4 parallel sends, raise if LAN is idle on many small files

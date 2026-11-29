@@ -4,7 +4,7 @@ AirDrop with chat, for any LAN, on macOS and Windows. One small native binary, n
 
 - **Discover** every other computer on the LAN running LANdrop (UDP multicast).
 - **Chat** with any of them (direct TCP).
-- **Send files and folders** as fast as the network allows: raw TCP stream, resumable, with a progress bar and cancel button per transfer. Drag and drop onto the window or use the file dialog. Received files land in `~/Downloads`.
+- **Send files and folders** as fast as the network allows: raw TCP stream, resumable, with a progress bar and cancel button per transfer. Drag and drop onto the window or use the file dialog. Received files land in `~/Downloads`. A dropped folder is mirrored to `~/Downloads/<folder>` on the peer (files there that the source lacks are removed), so the peer needs remote control on and the same passphrase.
 
 ## Use
 
