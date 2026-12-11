@@ -230,6 +230,7 @@ func listenBoth() (net.Listener, *net.UDPConn) {
 }
 
 func main() {
+	logErr := openLogFile() // first, so a failed start is in it too
 	host, _ := os.Hostname()
 	self = beacon{ID: fmt.Sprintf("%s-%d", host, os.Getpid()), Name: host, Host: platform.canHost}
 
@@ -242,6 +243,9 @@ func main() {
 	a := app.NewWithID(appID)
 	a.SetIcon(fyne.NewStaticResource("Icon.png", iconPNG))
 	gui = true
+	if logErr != nil {
+		appendLog("log file: " + logErr.Error())
+	}
 	if n := a.Preferences().String("name"); n != "" {
 		self.Name = n
 	}
@@ -507,14 +511,20 @@ var (
 	logLines []string
 )
 
-func appendLog(s string) {
-	line := time.Now().Format("15:04:05 ") + s
+// keepLine keeps a log line for the MCP log tool and in the log file.
+func keepLine(line string) {
 	logMu.Lock()
+	defer logMu.Unlock()
 	logLines = append(logLines, line)
 	if len(logLines) > logKeep {
 		logLines = logLines[len(logLines)-logKeep:]
 	}
-	logMu.Unlock()
+	writeLogFile(line)
+}
+
+func appendLog(s string) {
+	line := time.Now().Format("15:04:05 ") + s
+	keepLine(line)
 	if !gui {
 		return // no GUI (tests)
 	}
@@ -534,12 +544,7 @@ func appendLog(s string) {
 // appendFileLog logs prefix+path+suffix with path as a link to a Show/Open menu.
 func appendFileLog(prefix, path, suffix string) {
 	line := time.Now().Format("15:04:05 ") + prefix
-	logMu.Lock()
-	logLines = append(logLines, line+path+suffix)
-	if len(logLines) > logKeep {
-		logLines = logLines[len(logLines)-logKeep:]
-	}
-	logMu.Unlock()
+	keepLine(line + path + suffix)
 	if !gui {
 		return
 	}

@@ -96,7 +96,8 @@ type screenshotArgs struct {
 }
 
 type logArgs struct {
-	Lines int `json:"lines,omitempty"` // newest n lines; 0 => all kept
+	Lines int  `json:"lines,omitempty"` // newest n lines; 0 => all kept
+	File  bool `json:"file,omitempty"`  // from the log file, which spans runs and crashes
 }
 
 // updateArgs announces a LANdrop binary of Size bytes (op "update").
@@ -376,8 +377,17 @@ func runOp(op string, data json.RawMessage, from string) (resp ctrlResp, ok bool
 		return ctrlResp{OK: true, Stat: &s}, true
 	case "log":
 		var a logArgs
-		json.Unmarshal(data, &a)
-		return ctrlResp{OK: true, Log: lastLog(a.Lines)}, true
+		if err := json.Unmarshal(data, &a); err != nil {
+			return ctrlResp{Err: err.Error()}, true
+		}
+		if !a.File {
+			return ctrlResp{OK: true, Log: lastLog(a.Lines)}, true
+		}
+		lines, err := readLogFile(a.Lines)
+		if err != nil {
+			return ctrlResp{Err: err.Error()}, true
+		}
+		return ctrlResp{OK: true, Log: lines}, true
 	}
 	return ctrlResp{}, false
 }

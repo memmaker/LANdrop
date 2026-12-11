@@ -131,7 +131,8 @@ type statusIn struct {
 
 type logIn struct {
 	localTargetIn
-	Lines int `json:"lines,omitempty" jsonschema:"newest n lines (default 50, 0 = default)"`
+	Lines int  `json:"lines,omitempty" jsonschema:"newest n lines (default 50, 0 = default)"`
+	File  bool `json:"file,omitempty" jsonschema:"read the machine's log file instead of the window: it spans earlier runs and holds the panic or fatal error that ended a run, plus Fyne/GLFW errors"`
 }
 
 type logOut struct {
@@ -362,13 +363,17 @@ func newMCPServer() *mcp.Server {
 		})
 
 	addPeersTool(s, &mcp.Tool{Name: "log",
-		Description: "Read the newest lines of a machine's LANdrop log (the text in its window), oldest first."},
+		Description: "Read the newest lines of a machine's LANdrop log (the text in its window), oldest first. With file, read its log file instead (~/Library/Logs/LANdrop.log on macOS, %LocalAppData%\\LANdrop\\LANdrop.log on Windows): it spans runs, marks each start, and keeps what the window loses when LANdrop dies: the panic or fatal error that ended a run and Fyne/GLFW errors. Use it after a peer vanished or restarted unexpectedly."},
 		func(in logIn, p *peer) (logOut, error) {
 			n := cmp.Or(max(in.Lines, 0), defaultLogLines)
 			if p == nil {
+				if in.File {
+					lines, err := readLogFile(n)
+					return logOut{Lines: lines}, err
+				}
 				return logOut{Lines: lastLog(n)}, nil
 			}
-			r, err := okControl(p, "log", logArgs{Lines: n})
+			r, err := okControl(p, "log", logArgs{Lines: n, File: in.File})
 			if err != nil {
 				return logOut{}, err
 			}
