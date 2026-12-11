@@ -343,7 +343,7 @@ func runSession(p *peer, op sessionOp, a sessionArgs, queue <-chan fileJob, pr *
 // session opens one connection and copies *cur, then files from queue. It
 // leaves the file in progress in *cur when the connection fails.
 func session(p *peer, op sessionOp, a sessionArgs, queue <-chan fileJob, cur **fileJob, pr *progress, sent *atomic.Int64, failed *atomic.Bool) error {
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
+	c, err := dialPeer(p)
 	if err != nil {
 		return err
 	}

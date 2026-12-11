@@ -945,8 +945,8 @@ func heardAt(b beacon, addr string, at path) {
 		}
 	}
 	best := addr
-	for a, q := range p.paths {
-		if br := p.paths[best].rank(); q.rank() > br || q.rank() == br && old != nil && a == old.Addr {
+	for a := range p.paths {
+		if br := p.rankOf(best); p.rankOf(a) > br || p.rankOf(a) == br && old != nil && a == old.Addr {
 			best = a
 		}
 	}
@@ -956,6 +956,81 @@ func heardAt(b beacon, addr string, at path) {
 		appendLog(fmt.Sprintf("%s: now via %s (%s)", b.Name, p.Addr, p.Link))
 	}
 	peers[b.ID] = p
+}
+
+// A path that refused connections while another of the peer's paths took them
+// is passed over for this long; then it competes by rank again, so a fixed
+// firewall wins the cable back.
+const refusedKeep = 2 * time.Minute
+
+type peerAddr struct{ id, addr string }
+
+var refused = map[peerAddr]time.Time{} // when each refused path competes again; guarded by mu
+
+// rankOf is the rank of p's path at a, below every working path while a refuses
+// connections. Must be called with mu held.
+func (p *peer) rankOf(a string) int {
+	const belowWorking = 4 // above every path.rank()
+	r := p.paths[a].rank()
+	if until, ok := refused[peerAddr{p.ID, a}]; ok {
+		if time.Now().Before(until) {
+			return r - belowWorking
+		}
+		delete(refused, peerAddr{p.ID, a})
+	}
+	return r
+}
+
+// dialPeer connects to p over its current path, and when that fails, over its
+// other fresh paths, best first. A path that answers instead becomes the peer's
+// path and the failed one is passed over for refusedKeep: a peer heard on a
+// path whose firewall drops connections stays usable. Every connection to a
+// peer goes through here.
+func dialPeer(p *peer) (net.Conn, error) {
+	mu.Lock()
+	addrs := []string{p.Addr}
+	var others []string
+	for a, q := range p.paths {
+		if a != p.Addr && time.Since(q.seen) < pathFresh {
+			others = append(others, a)
+		}
+	}
+	sort.Slice(others, func(i, j int) bool { return p.paths[others[i]].rank() > p.paths[others[j]].rank() })
+	mu.Unlock()
+	addrs = append(addrs, others...)
+	var first error
+	for _, a := range addrs {
+		c, err := net.DialTimeout("tcp", net.JoinHostPort(a, fmt.Sprint(p.Port)), 5*time.Second)
+		if err == nil {
+			if first != nil {
+				useInstead(p.ID, addrs[0], a, first)
+			}
+			return c, nil
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	return nil, first
+}
+
+// useInstead moves peer id from its path bad, which failed with why, to good.
+func useInstead(id, bad, good string, why error) {
+	mu.Lock()
+	defer mu.Unlock()
+	refused[peerAddr{id, bad}] = time.Now().Add(refusedKeep)
+	p := peers[id]
+	if p == nil || p.Addr != bad {
+		return // gone, or already moved on
+	}
+	q, ok := p.paths[good]
+	if !ok {
+		return // good was no longer fresh at the last beacon; the next one ranks it
+	}
+	moved := *p // peers are replaced, never changed in place: others may hold p
+	moved.Addr, moved.Link = good, q.link
+	peers[id] = &moved
+	appendLog(fmt.Sprintf("%s: %s refuses connections (%v); now via %s (%s)", p.Name, bad, why, good, q.link))
 }
 
 // progress is one transfer: a row (label, bar, cancel) that writes through to w.
@@ -1097,7 +1172,7 @@ func humanBytes(b float64) string {
 // send writes a JSON header line then streams body (if any) over one TCP connection.
 // For files the receiver first answers with the byte offset it already has (resume).
 func send(p *peer, h header, body *os.File) error {
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
+	c, err := dialPeer(p)
 	if err != nil {
 		return err
 	}

@@ -489,7 +489,7 @@ func openScreen(p *peer) {
 
 // dialScreen opens a screen session on p through its remote-control gate.
 func dialScreen(p *peer) (net.Conn, *json.Decoder, error) {
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
+	c, err := dialPeer(p)
 	if err != nil {
 		return nil, nil, err
 	}

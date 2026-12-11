@@ -24,7 +24,7 @@ type peerInfo struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Addr string `json:"addr"`
-	Link string `json:"link" jsonschema:"medium LANdrop uses to reach the peer: wired or wireless; switches to wired by itself while a cable path is up"`
+	Link string `json:"link" jsonschema:"medium LANdrop uses to reach the peer: wired or wireless; switches to wired by itself while a cable path is up and takes connections"`
 }
 
 type diskOut struct {
@@ -328,7 +328,7 @@ func newMCPServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "landrop", Version: buildID()}, &mcp.ServerOptions{Instructions: mcpInstructions})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "list_peers",
-		Description: "List LANdrop machines currently online on the LAN, with the address and medium (wired or wireless) used to reach each. A cable path, when up, is preferred over Wi-Fi automatically; transfers already running stay on the path they started on."},
+		Description: "List LANdrop machines currently online on the LAN, with the address and medium (wired or wireless) used to reach each. A cable path, when up, is preferred over Wi-Fi automatically; transfers already running stay on the path they started on. When a connection fails on the current address (e.g. a firewall blocks LANdrop on that network) but another of the peer's addresses answers, LANdrop switches to that one, logs why, and tries the failed address again after 2 minutes."},
 		func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listOut, error) {
 			out := listOut{Peers: []peerInfo{}}
 			for _, p := range sortedPeers() {

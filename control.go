@@ -472,7 +472,7 @@ func request(p *peer, typ, op string, data any) (ctrlResp, error) {
 	if err != nil {
 		return ctrlResp{}, err
 	}
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
+	c, err := dialPeer(p)
 	if err != nil {
 		return ctrlResp{}, err
 	}
@@ -500,7 +500,7 @@ func sendUpdate(p *peer, local string) (ctrlResp, error) {
 	if err != nil {
 		return ctrlResp{}, err
 	}
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(p.Addr, fmt.Sprint(p.Port)), 5*time.Second)
+	c, err := dialPeer(p)
 	if err != nil {
 		return ctrlResp{}, err
 	}

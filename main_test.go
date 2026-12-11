@@ -128,3 +128,40 @@ func TestAppIDMatchesFyneApp(t *testing.T) {
 		t.Fatalf("FyneApp.toml ID differs from appID %q: preferences would split", appID)
 	}
 }
+
+// A peer whose best path refuses connections is reached over its next path,
+// which it keeps until the refused one has had refusedKeep to recover.
+func TestDialFallsBackFromRefusedPath(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	b := beacon{ID: "fallback-peer", Name: "fallback", Port: ln.Addr().(*net.TCPAddr).Port}
+	cable := peerAddr{b.ID, "::1"} // the listener is IPv4 only: ::1 refuses
+	t.Cleanup(func() { mu.Lock(); delete(peers, b.ID); delete(refused, cable); mu.Unlock() })
+	now := time.Now()
+	heardAt(b, "::1", path{now, linkWired, false})
+	heardAt(b, "127.0.0.1", path{now, linkWireless, true})
+	want := func(addr string) {
+		t.Helper()
+		if p, _ := findPeer(b.ID); p.Addr != addr {
+			t.Fatalf("path = %s, want %s", p.Addr, addr)
+		}
+	}
+	want("::1")
+	p, _ := findPeer(b.ID)
+	c, err := dialPeer(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	want("127.0.0.1")
+	heardAt(b, "::1", path{time.Now(), linkWired, false}) // the cable keeps beaconing
+	want("127.0.0.1")
+	mu.Lock()
+	refused[cable] = time.Now() // refusedKeep is over
+	mu.Unlock()
+	heardAt(b, "::1", path{time.Now(), linkWired, false})
+	want("::1")
+}
