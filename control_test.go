@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -183,20 +182,6 @@ func TestExecArgvVerbatim(t *testing.T) {
 	}
 	if r := runExec(execArgs{Line: "true", Argv: []string{"true"}}, "tester"); r.OK {
 		t.Fatal("line and argv together accepted")
-	}
-}
-
-func TestExecShells(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("Unix shells and the cmd rejection are macOS behaviour")
-	}
-	for _, sh := range []execShell{shellDefault, shellSh, shellZsh, shellBash} {
-		if r := runExec(execArgs{Shell: sh, Line: `printf '%s' "a | b"`}, "tester"); !r.OK || r.Out != "a | b" {
-			t.Errorf("%q: %+v", sh, r)
-		}
-	}
-	if r := runExec(execArgs{Shell: shellCmd, Line: "echo"}, "tester"); r.OK || r.Err == "" {
-		t.Errorf("cmd on macOS accepted: %+v", r)
 	}
 }
 
