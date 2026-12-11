@@ -20,21 +20,32 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// hasWifi: Mobile Hotspot needs a Wi-Fi adapter; without one Windows cannot
+// even create its tethering manager (ERROR_NOT_FOUND).
+// ponytail: checked at startup; a Wi-Fi stick plugged in later counts after a restart.
+var hasWifi = len(adaptersOfType(windows.IF_TYPE_IEEE80211)) > 0
+
 var platform = hotspotOS{
-	canHost:   true,
-	creds:     func() (hotspotCreds, error) { t, err := tether("config"); return t.hotspotCreds, err },
-	start:     func(hotspotCreds) error { _, err := tether("start"); return err },
-	stop:      func() error { _, err := tether("stop"); return err },
-	hosting:   func() (bool, error) { t, err := tether("config"); return t.On, err },
+	canHost: hasWifi,
+	creds:   func() (hotspotCreds, error) { t, err := tether("config"); return t.hotspotCreds, err },
+	start:   func(hotspotCreds) error { _, err := tether("start"); return err },
+	stop:    func() error { _, err := tether("stop"); return err },
+	hosting: func() (bool, error) {
+		if !hasWifi {
+			return false, nil
+		}
+		t, err := tether("config")
+		return t.On, err
+	},
 	join:      joinHotspotOS,
 	forget:    forgetHotspotOS,
 	linkLocal: func(string) bool { return true },
-	wired:     ethernetAdapters,
+	wired:     func() map[string]bool { return adaptersOfType(windows.IF_TYPE_ETHERNET_CSMACD) },
 }
 
-// ethernetAdapters names the adapters of type Ethernet, by the friendly name
-// net.Interface uses on Windows.
-func ethernetAdapters() map[string]bool {
+// adaptersOfType names the adapters of one IfType (Ethernet, Wi-Fi), by the
+// friendly name net.Interface uses on Windows.
+func adaptersOfType(ifType uint32) map[string]bool {
 	out := map[string]bool{}
 	size := uint32(16 << 10)
 	for {
@@ -49,7 +60,7 @@ func ethernetAdapters() map[string]bool {
 			return out
 		}
 		for a := first; a != nil; a = a.Next {
-			if a.IfType == windows.IF_TYPE_ETHERNET_CSMACD {
+			if a.IfType == ifType {
 				out[windows.UTF16PtrToString(a.FriendlyName)] = true
 			}
 		}
