@@ -4,6 +4,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File gaming-pc.ps1 -Name Xerxes
 #
+# LANdrop must be running (any user-started copy) so its path can be registered.
 # Kept on purpose: Store, Edge/WebView2, Xbox identity/TCUI (games link them),
 # XboxGipSvc (controllers), SysMain (games on HDD load faster), Defender
 # (Tamper Protection blocks scripted changes; turn it off by hand if wanted).
@@ -193,12 +194,12 @@ Step 'Recall feature removed' {
 
 # --- LANdrop: elevated at logon ---------------------------------------------
 Step 'LANdrop logon task (highest privileges)' {
-    $dir = 'C:\Program Files\LANdrop'; $exe = "$dir\LANdrop.exe"
-    $running = Get-Process LANdrop -ErrorAction SilentlyContinue | Select-Object -First 1
-    New-Item $dir -ItemType Directory -Force | Out-Null
-    if ($running -and $running.Path -ne $exe) { Copy-Item $running.Path $exe -Force }
-    if (!(Test-Path $exe)) { throw "no LANdrop.exe at $exe and none running to copy" }
-    $user = "$env:USERDOMAIN\$env:USERNAME"   # resolved to the SID at registration, survives the rename
+    # The one copy is wherever LANdrop runs from (Desktop on our machines); no second copy.
+    $exe = (Get-Process LANdrop -ErrorAction SilentlyContinue | Select-Object -First 1).Path
+    if (!$exe) { throw 'LANdrop is not running: start it once so the task knows its path' }
+    # Stored as MACHINE\user: after a rename the task still fires (SID kept), but in-place
+    # edits (Set-ScheduledTask) fail; this -Force re-register replaces it cleanly.
+    $user = $env:USERNAME
     Register-ScheduledTask -TaskName LANdrop -Force `
         -Action (New-ScheduledTaskAction -Execute $exe) `
         -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
@@ -214,7 +215,10 @@ Step "rename computer to $Name (applies at reboot)" {
 "done, $failures failure(s)"
 Stop-Transcript | Out-Null
 
-# Last: swap the unelevated LANdrop for the elevated task instance.
-$old = Get-Process LANdrop -ErrorAction SilentlyContinue | Where-Object Path -ne 'C:\Program Files\LANdrop\LANdrop.exe'
-if ($old) { $old | Stop-Process -Force; $old | Wait-Process -Timeout 10; Start-ScheduledTask -TaskName LANdrop }
+# Last: a LANdrop the task did not start (started by hand, unelevated) is swapped for
+# the task's elevated instance. Re-registering keeps a running task instance Running.
+if ((Get-ScheduledTask -TaskName LANdrop).State -ne 'Running') {
+    $old = Get-Process LANdrop -ErrorAction SilentlyContinue
+    $old | Stop-Process -Force; $old | Wait-Process -Timeout 10; Start-ScheduledTask -TaskName LANdrop
+}
 exit $failures
